@@ -1,0 +1,17 @@
+# Compiled binaries and test outputs
+/lintel
+*.exe
+*.test
+*.out
+
+# Local runtime config and secrets
+config.yaml
+.env
+.env.*
+
+# Coverage and editor files
+coverage.*
+.DS_Store
+.idea/
+.vscode/
+

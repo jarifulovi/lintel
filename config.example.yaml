@@ -1,0 +1,49 @@
+server:
+  addr: ":8080"
+  read_header_timeout: 5s
+  write_timeout: 15s
+  idle_timeout: 60s
+  shutdown_timeout: 10s
+  max_body_bytes: 1048576 # 1 MiB
+
+tiers:
+  free:
+    rate_per_sec: 2
+    burst: 5
+  pro:
+    rate_per_sec: 20
+    burst: 50
+
+rate_limiter:
+  eviction_interval: 1m
+  idle_ttl: 5m
+
+tenants:
+  - id: "tenant-alpha"
+    tier: "free"
+    api_key_sha256: "<sha256-hex>"
+  - id: "tenant-beta"
+    tier: "pro"
+    api_key_sha256: "<sha256-hex>"
+
+upstreams:
+  users:
+    prefix: "/api/v1/users"
+    target: "http://localhost:9001"
+    response_header_timeout: 3s
+    circuit_breaker:
+      failure_threshold: 5
+      cooldown: 15s
+      half_open_max_probes: 2
+  orders:
+    prefix: "/api/v1/orders"
+    target: "http://localhost:9002"
+    response_header_timeout: 3s
+    circuit_breaker:
+      failure_threshold: 5
+      cooldown: 15s
+      half_open_max_probes: 2
+
+aggregator:
+  dashboard_timeout: 2s
+
