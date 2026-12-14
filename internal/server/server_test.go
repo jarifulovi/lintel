@@ -9,13 +9,20 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"lintel/internal/config"
 	"lintel/internal/middleware"
 	"lintel/internal/proxy"
+)
+
+const (
+	testFreeKey = "dev-free-key"
+	testProKey  = "dev-pro-key"
 )
 
 func newTestConfig(usersURL, ordersURL string, maxBodyBytes int64) *config.Config {
@@ -134,11 +141,12 @@ func TestServer_ProxyRoutingAndSecurity(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	t.Run("routes users subpath with query and scrubs spoofed headers", func(t *testing.T) {
+	t.Run("routes users subpath with query and injects verified tenant id", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/users/42?role=admin", nil)
 		req.RemoteAddr = "198.51.100.10:5555"
 		req.Header.Set("X-Forwarded-For", "1.2.3.4")
 		req.Header.Set(proxy.HeaderTenantID, "spoofed-tenant")
+		req.Header.Set(middleware.HeaderAPIKey, testFreeKey)
 		rec := httptest.NewRecorder()
 
 		srv.Router().ServeHTTP(rec, req)
@@ -155,8 +163,8 @@ func TestServer_ProxyRoutingAndSecurity(t *testing.T) {
 		if strings.Contains(usersForwardedFor, "1.2.3.4") {
 			t.Fatalf("expected spoofed X-Forwarded-For to be stripped, got %q", usersForwardedFor)
 		}
-		if usersTenant != "" {
-			t.Fatalf("expected spoofed X-Tenant-Id to be stripped, got %q", usersTenant)
+		if usersTenant != "tenant-alpha" {
+			t.Fatalf("expected verified X-Tenant-Id 'tenant-alpha', got %q", usersTenant)
 		}
 		respReqID := rec.Header().Get(middleware.HeaderRequestID)
 		if respReqID == "" || usersReqID != respReqID {
@@ -166,6 +174,7 @@ func TestServer_ProxyRoutingAndSecurity(t *testing.T) {
 
 	t.Run("routes exact prefix and orders subpath", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/orders/99", nil)
+		req.Header.Set(middleware.HeaderAPIKey, testProKey)
 		rec := httptest.NewRecorder()
 		srv.Router().ServeHTTP(rec, req)
 
@@ -177,6 +186,7 @@ func TestServer_ProxyRoutingAndSecurity(t *testing.T) {
 		}
 
 		exactReq := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
+		exactReq.Header.Set(middleware.HeaderAPIKey, testProKey)
 		exactRec := httptest.NewRecorder()
 		srv.Router().ServeHTTP(exactRec, exactReq)
 
@@ -223,6 +233,7 @@ func TestServer_BodyLimitEnforced(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/orders", strings.NewReader(strings.Repeat("a", 64)))
+	req.Header.Set(middleware.HeaderAPIKey, testProKey)
 	rec := httptest.NewRecorder()
 	srv.Router().ServeHTTP(rec, req)
 
@@ -278,8 +289,15 @@ func TestServer_GracefulShutdownLifecycle(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Send a real HTTP request through the live TCP listener to the proxied upstream.
-	resp, err := client.Get(baseURL + "/api/v1/users/7")
+	// Send a real authenticated HTTP request through the live TCP listener to the proxied upstream.
+	proxyReq, err := http.NewRequest(http.MethodGet, baseURL+"/api/v1/users/7", nil)
+	if err != nil {
+		cancel()
+		t.Fatalf("NewRequest: %v", err)
+	}
+	proxyReq.Header.Set(middleware.HeaderAPIKey, testFreeKey)
+
+	resp, err := client.Do(proxyReq)
 	if err != nil {
 		cancel()
 		t.Fatalf("GET /api/v1/users/7: %v", err)
@@ -303,6 +321,132 @@ func TestServer_GracefulShutdownLifecycle(t *testing.T) {
 	}
 	if srv.Readiness().IsReady() {
 		t.Fatal("expected readiness to be false after shutdown")
+	}
+}
+
+func TestServer_AuthEnforcement(t *testing.T) {
+	var upstreamHits atomic.Int64
+	users := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer users.Close()
+	orders := httptest.NewServer(http.NewServeMux())
+	defer orders.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	srv, err := New(newTestConfig(users.URL, orders.URL, 1024), logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv.Readiness().SetReady(true)
+
+	t.Run("probes work without api key", func(t *testing.T) {
+		for _, path := range []string{"/healthz", "/readyz"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: expected 200 without api key, got %d", path, rec.Code)
+			}
+		}
+	})
+
+	t.Run("missing or invalid api key returns 401 and never reaches upstream", func(t *testing.T) {
+		for _, key := range []string{"", "invalid-key"} {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/users/42", nil)
+			if key != "" {
+				req.Header.Set(middleware.HeaderAPIKey, key)
+			}
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("key %q: expected 401, got %d", key, rec.Code)
+			}
+		}
+		if hits := upstreamHits.Load(); hits != 0 {
+			t.Fatalf("expected 0 upstream hits for unauthenticated requests, got %d", hits)
+		}
+	})
+}
+
+func TestServer_RateLimitAndTenantIsolation(t *testing.T) {
+	var upstreamHits atomic.Int64
+	var lastTenant atomic.Value
+
+	users := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		lastTenant.Store(r.Header.Get(proxy.HeaderTenantID))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer users.Close()
+	orders := httptest.NewServer(http.NewServeMux())
+	defer orders.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	srv, err := New(newTestConfig(users.URL, orders.URL, 1024), logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Exhaust the free tenant burst (5).
+	for i := range 5 {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/users/1", nil)
+		req.Header.Set(middleware.HeaderAPIKey, testFreeKey)
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("free request %d: expected 200, got %d", i+1, rec.Code)
+		}
+		if rec.Header().Get(middleware.HeaderRateLimitLimit) != "5" {
+			t.Fatalf("expected X-RateLimit-Limit 5, got %q", rec.Header().Get(middleware.HeaderRateLimitLimit))
+		}
+		if rec.Header().Get(middleware.HeaderRateLimitRemaining) != strconv.Itoa(4-i) {
+			t.Fatalf("expected X-RateLimit-Remaining %d, got %q", 4-i, rec.Header().Get(middleware.HeaderRateLimitRemaining))
+		}
+	}
+
+	// 6th free request must be shed with 429 + Retry-After and must not reach upstream.
+	throttledReq := httptest.NewRequest(http.MethodGet, "/api/v1/users/1", nil)
+	throttledReq.Header.Set(middleware.HeaderAPIKey, testFreeKey)
+	throttledRec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(throttledRec, throttledReq)
+
+	if throttledRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 6th free request, got %d", throttledRec.Code)
+	}
+	if throttledRec.Header().Get(middleware.HeaderRateLimitRemaining) != "0" {
+		t.Fatalf("expected X-RateLimit-Remaining 0, got %q", throttledRec.Header().Get(middleware.HeaderRateLimitRemaining))
+	}
+	retryAfter, err := strconv.Atoi(throttledRec.Header().Get(middleware.HeaderRetryAfter))
+	if err != nil || retryAfter < 1 {
+		t.Fatalf("expected numeric Retry-After >= 1, got %q (%v)", throttledRec.Header().Get(middleware.HeaderRetryAfter), err)
+	}
+	if hits := upstreamHits.Load(); hits != 5 {
+		t.Fatalf("expected throttled request not to hit upstream (want 5 hits, got %d)", hits)
+	}
+
+	// Pro tenant remains unaffected and receives verified X-Tenant-Id downstream.
+	proReq := httptest.NewRequest(http.MethodGet, "/api/v1/users/1", nil)
+	proReq.Header.Set(middleware.HeaderAPIKey, testProKey)
+	proRec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(proRec, proReq)
+
+	if proRec.Code != http.StatusOK {
+		t.Fatalf("expected pro tenant to succeed with 200, got %d", proRec.Code)
+	}
+	if got, _ := lastTenant.Load().(string); got != "tenant-beta" {
+		t.Fatalf("expected downstream X-Tenant-Id 'tenant-beta', got %q", got)
+	}
+	if proRec.Header().Get(middleware.HeaderRateLimitLimit) != "50" {
+		t.Fatalf("expected pro X-RateLimit-Limit 50, got %q", proRec.Header().Get(middleware.HeaderRateLimitLimit))
+	}
+	if proRec.Header().Get(middleware.HeaderRateLimitRemaining) != "49" {
+		t.Fatalf("expected pro X-RateLimit-Remaining 49, got %q", proRec.Header().Get(middleware.HeaderRateLimitRemaining))
 	}
 }
 

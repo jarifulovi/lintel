@@ -13,22 +13,25 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"lintel/internal/auth"
 	"lintel/internal/config"
 	"lintel/internal/middleware"
 	"lintel/internal/observability"
 	"lintel/internal/proxy"
+	"lintel/internal/ratelimit"
 )
 
 const defaultProxyBufferSize = 32 * 1024
 
 // Server coordinates the HTTP listener, Gin router, reverse proxies, and graceful shutdown.
 type Server struct {
-	cfg        *config.Config
-	logger     *slog.Logger
-	router     *gin.Engine
-	httpServer *http.Server
-	readiness  *observability.Readiness
-	transports []*http.Transport
+	cfg         *config.Config
+	logger      *slog.Logger
+	router      *gin.Engine
+	httpServer  *http.Server
+	readiness   *observability.Readiness
+	rateLimiter *ratelimit.MemoryStore
+	transports  []*http.Transport
 }
 
 // New validates cfg and wires the Gin router, middleware stack, probes, and upstream proxies.
@@ -50,12 +53,27 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 	})
 
+	authStore, err := auth.NewStaticStore(cfg.Tenants)
+	if err != nil {
+		return nil, fmt.Errorf("server: init auth store: %w", err)
+	}
+
+	rateLimiter, err := ratelimit.NewMemoryStore(cfg.Tiers, cfg.RateLimiter.EvictionInterval, cfg.RateLimiter.IdleTTL)
+	if err != nil {
+		return nil, fmt.Errorf("server: init rate limiter: %w", err)
+	}
+
 	readiness := observability.NewReadiness(false)
 	router.GET("/healthz", observability.HealthzHandler())
 	router.GET("/readyz", observability.ReadyzHandler(readiness))
 
 	proxyGroup := router.Group("")
-	proxyGroup.Use(middleware.AccessLogger(logger), middleware.BodyLimit(cfg.Server.MaxBodyBytes))
+	proxyGroup.Use(
+		middleware.AccessLogger(logger),
+		middleware.BodyLimit(cfg.Server.MaxBodyBytes),
+		middleware.Auth(authStore, logger),
+		middleware.RateLimit(rateLimiter, logger),
+	)
 
 	bufferPool := proxy.NewBufferPool(defaultProxyBufferSize)
 	transports, err := registerUpstreams(proxyGroup, cfg.Upstreams, bufferPool, logger)
@@ -72,12 +90,13 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 	}
 
 	return &Server{
-		cfg:        cfg,
-		logger:     logger,
-		router:     router,
-		httpServer: httpServer,
-		readiness:  readiness,
-		transports: transports,
+		cfg:         cfg,
+		logger:      logger,
+		router:      router,
+		httpServer:  httpServer,
+		readiness:   readiness,
+		rateLimiter: rateLimiter,
+		transports:  transports,
 	}, nil
 }
 
@@ -150,6 +169,9 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		return errors.New("server: listener must not be nil")
 	}
 
+	evictionCtx, stopEviction := context.WithCancel(context.Background())
+	evictionDone := s.rateLimiter.StartEviction(evictionCtx)
+
 	s.readiness.SetReady(true)
 	s.logger.Info("gateway listening", slog.String("addr", ln.Addr().String()))
 
@@ -165,15 +187,17 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	select {
 	case err := <-errCh:
 		s.readiness.SetReady(false)
+		stopEviction()
+		<-evictionDone
 		s.closeIdleConnections()
 		return err
 	case <-ctx.Done():
 		s.logger.Info("shutdown signal received")
-		return s.shutdown(errCh)
+		return s.shutdown(errCh, stopEviction, evictionDone)
 	}
 }
 
-func (s *Server) shutdown(errCh <-chan error) error {
+func (s *Server) shutdown(errCh <-chan error, stopEviction context.CancelFunc, evictionDone <-chan struct{}) error {
 	// 1. Flip readiness so load balancers stop routing new traffic.
 	s.readiness.SetReady(false)
 
@@ -184,7 +208,9 @@ func (s *Server) shutdown(errCh <-chan error) error {
 	shutdownErr := s.httpServer.Shutdown(shutdownCtx)
 	serveErr := <-errCh
 
-	// 3. Reserved hook for Milestone 2 background worker cancellation (e.g., rate-limiter TTL ticker).
+	// 3. Stop background rate-limiter TTL eviction goroutine cleanly.
+	stopEviction()
+	<-evictionDone
 
 	// 4. Release idle upstream TCP connections.
 	s.closeIdleConnections()
