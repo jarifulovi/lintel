@@ -29,6 +29,7 @@ tenants:
 upstreams:
   users:
     prefix: "/api/v1/users"
+    strip_prefix: "/api/v1"
     target: "http://localhost:9001"
     response_header_timeout: 3s
     circuit_breaker:
@@ -37,6 +38,7 @@ upstreams:
       half_open_max_probes: 2
   orders:
     prefix: "/api/v1/orders"
+    strip_prefix: "/api/v1"
     target: "http://localhost:9002"
     response_header_timeout: 3s
     circuit_breaker:
