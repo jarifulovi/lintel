@@ -28,6 +28,26 @@ func newTestConfig(usersURL, ordersURL string, maxBodyBytes int64) *config.Confi
 			ShutdownTimeout:   3 * time.Second,
 			MaxBodyBytes:      maxBodyBytes,
 		},
+		Tiers: map[string]config.TierConfig{
+			"free": {RatePerSec: 2, Burst: 5},
+			"pro":  {RatePerSec: 20, Burst: 50},
+		},
+		RateLimiter: config.RateLimiterConfig{
+			EvictionInterval: 1 * time.Minute,
+			IdleTTL:          5 * time.Minute,
+		},
+		Tenants: []config.TenantConfig{
+			{
+				ID:           "tenant-alpha",
+				Tier:         "free",
+				APIKeySHA256: "febebc1a5231ad4ef499c130454eae792d647fb73f8430d0ca286ee813f66827",
+			},
+			{
+				ID:           "tenant-beta",
+				Tier:         "pro",
+				APIKeySHA256: "932c4d96fbf708dc20ff24470c3d1d144c63bf401bfcc38304de00e5c9cd7c09",
+			},
+		},
 		Upstreams: map[string]config.UpstreamConfig{
 			"users": {
 				Prefix:                "/api/v1/users",

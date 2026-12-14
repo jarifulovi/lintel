@@ -1,9 +1,11 @@
 package config
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"slices"
@@ -111,13 +113,25 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
-// Validate checks that required Milestone 1 configuration fields are well-formed.
+// Validate checks that required gateway configuration fields are well-formed.
 func (c *Config) Validate() error {
 	if c == nil {
 		return errors.New("config must not be nil")
 	}
 
 	if err := c.Server.validate(); err != nil {
+		return err
+	}
+
+	if err := validateTiers(c.Tiers); err != nil {
+		return err
+	}
+
+	if err := c.RateLimiter.validate(); err != nil {
+		return err
+	}
+
+	if err := validateTenants(c.Tenants, c.Tiers); err != nil {
 		return err
 	}
 
@@ -147,6 +161,81 @@ func (s ServerConfig) validate() error {
 	if s.MaxBodyBytes <= 0 {
 		return errors.New("server.max_body_bytes must be positive")
 	}
+	return nil
+}
+
+func validateTiers(tiers map[string]TierConfig) error {
+	if len(tiers) == 0 {
+		return errors.New("tiers must define at least one tier")
+	}
+
+	names := make([]string, 0, len(tiers))
+	for name := range tiers {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	for _, name := range names {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("tiers name must not be empty")
+		}
+		t := tiers[name]
+		if math.IsNaN(t.RatePerSec) || math.IsInf(t.RatePerSec, 0) || t.RatePerSec <= 0 {
+			return fmt.Errorf("tiers.%s.rate_per_sec must be a finite positive number", name)
+		}
+		if t.Burst <= 0 {
+			return fmt.Errorf("tiers.%s.burst must be positive", name)
+		}
+	}
+
+	return nil
+}
+
+func (r RateLimiterConfig) validate() error {
+	if r.EvictionInterval <= 0 {
+		return errors.New("rate_limiter.eviction_interval must be positive")
+	}
+	if r.IdleTTL <= 0 {
+		return errors.New("rate_limiter.idle_ttl must be positive")
+	}
+	return nil
+}
+
+func validateTenants(tenants []TenantConfig, tiers map[string]TierConfig) error {
+	if len(tenants) == 0 {
+		return errors.New("tenants must define at least one tenant")
+	}
+
+	seenIDs := make(map[string]int, len(tenants))
+	seenDigests := make(map[string]string, len(tenants))
+
+	for i, t := range tenants {
+		id := strings.TrimSpace(t.ID)
+		if id == "" {
+			return fmt.Errorf("tenants[%d].id must not be empty", i)
+		}
+		if prevIdx, exists := seenIDs[id]; exists {
+			return fmt.Errorf("tenants[%d].id %q duplicates tenants[%d].id", i, id, prevIdx)
+		}
+		seenIDs[id] = i
+
+		if _, exists := tiers[t.Tier]; !exists {
+			return fmt.Errorf("tenants[%d].tier %q is not defined in tiers", i, t.Tier)
+		}
+
+		rawHex := strings.TrimSpace(t.APIKeySHA256)
+		decoded, err := hex.DecodeString(rawHex)
+		if err != nil || len(decoded) != 32 {
+			return fmt.Errorf("tenants[%d].api_key_sha256 must be a valid 64-character SHA-256 hex digest", i)
+		}
+
+		normalized := strings.ToLower(rawHex)
+		if prevTenant, exists := seenDigests[normalized]; exists {
+			return fmt.Errorf("tenants[%d].api_key_sha256 duplicates key assigned to tenant %q", i, prevTenant)
+		}
+		seenDigests[normalized] = id
+	}
+
 	return nil
 }
 

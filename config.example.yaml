@@ -21,10 +21,12 @@ rate_limiter:
 tenants:
   - id: "tenant-alpha"
     tier: "free"
-    api_key_sha256: "<sha256-hex>"
+    # Dev key: "dev-free-key"
+    api_key_sha256: "febebc1a5231ad4ef499c130454eae792d647fb73f8430d0ca286ee813f66827"
   - id: "tenant-beta"
     tier: "pro"
-    api_key_sha256: "<sha256-hex>"
+    # Dev key: "dev-pro-key"
+    api_key_sha256: "932c4d96fbf708dc20ff24470c3d1d144c63bf401bfcc38304de00e5c9cd7c09"
 
 upstreams:
   users:

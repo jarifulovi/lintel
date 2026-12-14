@@ -1,11 +1,17 @@
 package config
 
 import (
-	"path/filepath"
+	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+)
+
+const (
+	testFreeDigest = "febebc1a5231ad4ef499c130454eae792d647fb73f8430d0ca286ee813f66827"
+	testProDigest  = "932c4d96fbf708dc20ff24470c3d1d144c63bf401bfcc38304de00e5c9cd7c09"
 )
 
 func writeTempConfig(t *testing.T, content string) string {
@@ -27,6 +33,20 @@ server:
   shutdown_timeout: 10s
   max_body_bytes: 1048576
 
+tiers:
+  free:
+    rate_per_sec: 2
+    burst: 5
+
+rate_limiter:
+  eviction_interval: 1m
+  idle_ttl: 5m
+
+tenants:
+  - id: "tenant-alpha"
+    tier: "free"
+    api_key_sha256: "febebc1a5231ad4ef499c130454eae792d647fb73f8430d0ca286ee813f66827"
+
 upstreams:
   users:
     prefix: "/api/v1/users"
@@ -34,6 +54,39 @@ upstreams:
     target: "http://localhost:9001"
     response_header_timeout: 3s
 `
+}
+
+func validTestConfig() Config {
+	return Config{
+		Server: ServerConfig{
+			Addr:              ":8080",
+			ReadHeaderTimeout: 5 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			ShutdownTimeout:   10 * time.Second,
+			MaxBodyBytes:      1024,
+		},
+		Tiers: map[string]TierConfig{
+			"free": {RatePerSec: 2, Burst: 5},
+			"pro":  {RatePerSec: 20, Burst: 50},
+		},
+		RateLimiter: RateLimiterConfig{
+			EvictionInterval: 1 * time.Minute,
+			IdleTTL:          5 * time.Minute,
+		},
+		Tenants: []TenantConfig{
+			{ID: "tenant-alpha", Tier: "free", APIKeySHA256: testFreeDigest},
+			{ID: "tenant-beta", Tier: "pro", APIKeySHA256: testProDigest},
+		},
+		Upstreams: map[string]UpstreamConfig{
+			"users": {
+				Prefix:                "/api/v1/users",
+				StripPrefix:           "/api/v1",
+				Target:                "http://localhost:9001",
+				ResponseHeaderTimeout: 3 * time.Second,
+			},
+		},
+	}
 }
 
 func TestLoad_ExampleConfig(t *testing.T) {
@@ -74,6 +127,12 @@ func TestLoad_ExampleConfig(t *testing.T) {
 	}
 	if len(cfg.Tenants) != 2 {
 		t.Fatalf("expected 2 tenants, got %d", len(cfg.Tenants))
+	}
+	if cfg.Tenants[0].APIKeySHA256 != testFreeDigest {
+		t.Fatalf("expected tenant[0] digest %q, got %q", testFreeDigest, cfg.Tenants[0].APIKeySHA256)
+	}
+	if cfg.Tenants[1].APIKeySHA256 != testProDigest {
+		t.Fatalf("expected tenant[1] digest %q, got %q", testProDigest, cfg.Tenants[1].APIKeySHA256)
 	}
 	if cfg.Aggregator.DashboardTimeout != 2*time.Second {
 		t.Fatalf("expected dashboard_timeout 2s, got %v", cfg.Aggregator.DashboardTimeout)
@@ -119,27 +178,6 @@ func TestLoad_UnknownFieldRejected(t *testing.T) {
 }
 
 func TestValidate_ServerErrors(t *testing.T) {
-	baseConfig := func() Config {
-		return Config{
-			Server: ServerConfig{
-				Addr:              ":8080",
-				ReadHeaderTimeout: 5 * time.Second,
-				WriteTimeout:      15 * time.Second,
-				IdleTimeout:       60 * time.Second,
-				ShutdownTimeout:   10 * time.Second,
-				MaxBodyBytes:      1024,
-			},
-			Upstreams: map[string]UpstreamConfig{
-				"users": {
-					Prefix:                "/api/v1/users",
-					StripPrefix:           "/api/v1",
-					Target:                "http://localhost:9001",
-					ResponseHeaderTimeout: 3 * time.Second,
-				},
-			},
-		}
-	}
-
 	tests := []struct {
 		name   string
 		mutate func(*Config)
@@ -184,7 +222,7 @@ func TestValidate_ServerErrors(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := baseConfig()
+			cfg := validTestConfig()
 			tc.mutate(&cfg)
 			if err := cfg.Validate(); err == nil {
 				t.Fatalf("expected validation error for %s, got nil", tc.name)
@@ -194,15 +232,6 @@ func TestValidate_ServerErrors(t *testing.T) {
 }
 
 func TestValidate_UpstreamErrors(t *testing.T) {
-	validServer := ServerConfig{
-		Addr:              ":8080",
-		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		ShutdownTimeout:   10 * time.Second,
-		MaxBodyBytes:      1024,
-	}
-
 	tests := []struct {
 		name      string
 		upstreams map[string]UpstreamConfig
@@ -334,10 +363,8 @@ func TestValidate_UpstreamErrors(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := Config{
-				Server:    validServer,
-				Upstreams: tc.upstreams,
-			}
+			cfg := validTestConfig()
+			cfg.Upstreams = tc.upstreams
 			if err := cfg.Validate(); err == nil {
 				t.Fatalf("expected validation error for %s, got nil", tc.name)
 			}
@@ -346,27 +373,178 @@ func TestValidate_UpstreamErrors(t *testing.T) {
 }
 
 func TestValidate_OptionalStripPrefix(t *testing.T) {
-	cfg := Config{
-		Server: ServerConfig{
-			Addr:              ":8080",
-			ReadHeaderTimeout: 5 * time.Second,
-			WriteTimeout:      15 * time.Second,
-			IdleTimeout:       60 * time.Second,
-			ShutdownTimeout:   10 * time.Second,
-			MaxBodyBytes:      1024,
-		},
-		Upstreams: map[string]UpstreamConfig{
-			"users": {
-				Prefix:                "/api/v1/users",
-				StripPrefix:           "",
-				Target:                "https://users.internal:9443",
-				ResponseHeaderTimeout: 3 * time.Second,
-			},
+	cfg := validTestConfig()
+	cfg.Upstreams = map[string]UpstreamConfig{
+		"users": {
+			Prefix:                "/api/v1/users",
+			StripPrefix:           "",
+			Target:                "https://users.internal:9443",
+			ResponseHeaderTimeout: 3 * time.Second,
 		},
 	}
 
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("expected valid config without strip_prefix, got: %v", err)
+	}
+}
+
+func TestValidate_TierErrors(t *testing.T) {
+	tests := []struct {
+		name  string
+		tiers map[string]TierConfig
+	}{
+		{
+			name:  "empty tiers",
+			tiers: map[string]TierConfig{},
+		},
+		{
+			name: "blank tier name",
+			tiers: map[string]TierConfig{
+				"   ": {RatePerSec: 2, Burst: 5},
+			},
+		},
+		{
+			name: "zero rate_per_sec",
+			tiers: map[string]TierConfig{
+				"free": {RatePerSec: 0, Burst: 5},
+			},
+		},
+		{
+			name: "negative rate_per_sec",
+			tiers: map[string]TierConfig{
+				"free": {RatePerSec: -1, Burst: 5},
+			},
+		},
+		{
+			name: "inf rate_per_sec",
+			tiers: map[string]TierConfig{
+				"free": {RatePerSec: math.Inf(1), Burst: 5},
+			},
+		},
+		{
+			name: "nan rate_per_sec",
+			tiers: map[string]TierConfig{
+				"free": {RatePerSec: math.NaN(), Burst: 5},
+			},
+		},
+		{
+			name: "zero burst",
+			tiers: map[string]TierConfig{
+				"free": {RatePerSec: 2, Burst: 0},
+			},
+		},
+		{
+			name: "negative burst",
+			tiers: map[string]TierConfig{
+				"free": {RatePerSec: 2, Burst: -5},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			cfg.Tiers = tc.tiers
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidate_RateLimiterErrors(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{
+			name: "non-positive eviction_interval",
+			mutate: func(c *Config) {
+				c.RateLimiter.EvictionInterval = 0
+			},
+		},
+		{
+			name: "non-positive idle_ttl",
+			mutate: func(c *Config) {
+				c.RateLimiter.IdleTTL = -time.Second
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			tc.mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidate_TenantErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		tenants []TenantConfig
+	}{
+		{
+			name:    "empty tenants",
+			tenants: []TenantConfig{},
+		},
+		{
+			name: "blank tenant id",
+			tenants: []TenantConfig{
+				{ID: "  ", Tier: "free", APIKeySHA256: testFreeDigest},
+			},
+		},
+		{
+			name: "duplicate tenant id",
+			tenants: []TenantConfig{
+				{ID: "tenant-alpha", Tier: "free", APIKeySHA256: testFreeDigest},
+				{ID: "tenant-alpha", Tier: "pro", APIKeySHA256: testProDigest},
+			},
+		},
+		{
+			name: "undefined tier",
+			tenants: []TenantConfig{
+				{ID: "tenant-alpha", Tier: "enterprise", APIKeySHA256: testFreeDigest},
+			},
+		},
+		{
+			name: "empty api_key_sha256",
+			tenants: []TenantConfig{
+				{ID: "tenant-alpha", Tier: "free", APIKeySHA256: ""},
+			},
+		},
+		{
+			name: "non-hex api_key_sha256",
+			tenants: []TenantConfig{
+				{ID: "tenant-alpha", Tier: "free", APIKeySHA256: strings.Repeat("z", 64)},
+			},
+		},
+		{
+			name: "short api_key_sha256",
+			tenants: []TenantConfig{
+				{ID: "tenant-alpha", Tier: "free", APIKeySHA256: "abcd"},
+			},
+		},
+		{
+			name: "duplicate api_key_sha256 with mixed case",
+			tenants: []TenantConfig{
+				{ID: "tenant-alpha", Tier: "free", APIKeySHA256: testFreeDigest},
+				{ID: "tenant-beta", Tier: "pro", APIKeySHA256: strings.ToUpper(testFreeDigest)},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			cfg.Tenants = tc.tenants
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
 	}
 }
 
