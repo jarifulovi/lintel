@@ -192,12 +192,15 @@ lintel/
 │   ├── proxy/             # Modern httputil.ReverseProxy (Rewrite) + tuned http.Transport
 │   ├── aggregator/        # Concurrent errgroup BFF fan-out handler
 │   ├── middleware/        # Request ID, slog logger, recovery, body limit, auth, rate limit
-│   └── observability/     # slog setup, lightweight Prometheus /metrics, /healthz, /readyz
+│   ├── observability/     # slog setup, lightweight Prometheus /metrics, /healthz, /readyz
+│   └── server/            # Gin server assembly, route wiring, and ordered graceful shutdown
 ├── configs/
 │   └── config.example.yaml
 ├── Makefile               # run, test, test-race, bench, sim targets
 └── CONTEXT.md             # This living architecture & context document
 ```
+
+> **Incremental Layout Note:** During Milestones 1–3, `main.go` and `config.example.yaml` live at the repository root to avoid premature folder sprawl; `cmd/` and `configs/` are introduced in Milestone 4 alongside `mock-upstream` and `simulator`.
 
 ---
 
@@ -235,6 +238,7 @@ tenants:
 upstreams:
   users:
     prefix: "/api/v1/users"
+    strip_prefix: "/api/v1"
     target: "http://localhost:9001"
     response_header_timeout: 3s
     circuit_breaker:
@@ -243,6 +247,7 @@ upstreams:
       half_open_max_probes: 2
   orders:
     prefix: "/api/v1/orders"
+    strip_prefix: "/api/v1"
     target: "http://localhost:9002"
     response_header_timeout: 3s
     circuit_breaker:
@@ -259,7 +264,7 @@ aggregator:
 ## 9. Build Milestones & Future Extension Backlog
 
 ### Core Build Milestones (Zero External Infra)
-- [ ] **Milestone 1 — Core Foundation:** `go.mod`, config loader + fail-fast validation, `slog` + `X-Request-Id` + body-limit middleware, `/healthz` & `/readyz`, modern `ReverseProxy` (`Rewrite`) with tuned `http.Transport`, graceful shutdown.
+- [x] **Milestone 1 — Core Foundation:** `go.mod`, config loader + fail-fast validation, `slog` + `X-Request-Id` + body-limit middleware, `/healthz` & `/readyz`, modern `ReverseProxy` (`Rewrite`) with tuned `http.Transport`, graceful shutdown.
 - [ ] **Milestone 2 — Edge Auth & Tiered Rate Limiting:** `auth.Store` (SHA-256 + `crypto/subtle` + `hash-key` helper), `ratelimit.Limiter` interface, per-tenant token bucket + TTL eviction, quota headers, unit + `-race` + benchmark tests.
 - [ ] **Milestone 3 — Resilience & Fan-Out:** `circuitbreaker.Breaker` per upstream (`Closed`/`Open`/`Half-Open` with bounded probes), `errgroup` BFF aggregator (`/api/v1/dashboard/:userId`) sharing breakers & transport, `httptest` E2E integration suite.
 - [ ] **Milestone 4 — Observability, Chaos Proof & Polish:** Zero-dependency Prometheus `/metrics`, `cmd/mock-upstream` + `cmd/simulator` with live `p50`/`p95`/`p99` & fault injection, `Makefile`, and public GitHub `README.md`.
