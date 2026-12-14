@@ -7,6 +7,7 @@ type contextKey int
 const (
 	requestIDKey contextKey = iota
 	tenantIDKey
+	tenantTierKey
 )
 
 // WithRequestID returns a copy of ctx carrying the validated request ID.
@@ -41,5 +42,22 @@ func TenantIDFromContext(ctx context.Context) (string, bool) {
 		return "", false
 	}
 	return id, true
+}
+
+// WithTenantTier returns a copy of ctx carrying the authenticated tenant's plan tier.
+func WithTenantTier(ctx context.Context, tier string) context.Context {
+	return context.WithValue(ctx, tenantTierKey, tier)
+}
+
+// TenantTierFromContext extracts the authenticated tenant's plan tier from ctx.
+func TenantTierFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	tier, ok := ctx.Value(tenantTierKey).(string)
+	if !ok || tier == "" {
+		return "", false
+	}
+	return tier, true
 }
 

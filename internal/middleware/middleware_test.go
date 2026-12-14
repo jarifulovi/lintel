@@ -12,8 +12,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"lintel/internal/auth"
+	"lintel/internal/config"
+	"lintel/internal/ratelimit"
 )
 
 func init() {
@@ -27,6 +32,9 @@ func TestContextHelpers(t *testing.T) {
 	if id, ok := TenantIDFromContext(nil); ok || id != "" {
 		t.Fatalf("expected empty/false for nil context tenant id, got %q/%v", id, ok)
 	}
+	if tier, ok := TenantTierFromContext(nil); ok || tier != "" {
+		t.Fatalf("expected empty/false for nil context tenant tier, got %q/%v", tier, ok)
+	}
 
 	ctx := context.Background()
 	if id, ok := RequestIDFromContext(ctx); ok || id != "" {
@@ -35,12 +43,16 @@ func TestContextHelpers(t *testing.T) {
 
 	ctx = WithRequestID(ctx, "req-123")
 	ctx = WithTenantID(ctx, "tenant-alpha")
+	ctx = WithTenantTier(ctx, "free")
 
 	if id, ok := RequestIDFromContext(ctx); !ok || id != "req-123" {
 		t.Fatalf("expected req-123/true, got %q/%v", id, ok)
 	}
 	if id, ok := TenantIDFromContext(ctx); !ok || id != "tenant-alpha" {
 		t.Fatalf("expected tenant-alpha/true, got %q/%v", id, ok)
+	}
+	if tier, ok := TenantTierFromContext(ctx); !ok || tier != "free" {
+		t.Fatalf("expected free/true, got %q/%v", tier, ok)
 	}
 }
 
@@ -281,5 +293,351 @@ func TestRecovery(t *testing.T) {
 		r.ServeHTTP(rec, req)
 		t.Fatal("expected ServeHTTP to panic with http.ErrAbortHandler")
 	})
+}
+
+type failingAuthStore struct {
+	err error
+}
+
+func (f failingAuthStore) Resolve(_ string) (auth.Tenant, error) {
+	return auth.Tenant{}, f.err
+}
+
+type stubLimiter struct {
+	calls    int
+	lastID   string
+	lastTier string
+	decision ratelimit.Decision
+	err      error
+}
+
+func (s *stubLimiter) Allow(_ context.Context, tenantID, tier string) (ratelimit.Decision, error) {
+	s.calls++
+	s.lastID = tenantID
+	s.lastTier = tier
+	return s.decision, s.err
+}
+
+func TestAuthMiddleware(t *testing.T) {
+	store, err := auth.NewStaticStore([]config.TenantConfig{
+		{
+			ID:           "tenant-alpha",
+			Tier:         "free",
+			APIKeySHA256: auth.HashAPIKey("dev-free-key"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewStaticStore: %v", err)
+	}
+
+	t.Run("missing api key returns 401", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+		called := false
+		r := gin.New()
+		r.Use(RequestID(), Auth(store, logger))
+		r.GET("/data", func(c *gin.Context) {
+			called = true
+			c.Status(http.StatusOK)
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/data", nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if called {
+			t.Fatal("downstream handler should not run on missing key")
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401, got %d", rec.Code)
+		}
+		var body map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["error"] != "missing api key" {
+			t.Fatalf("unexpected body: %s (%v)", rec.Body.String(), err)
+		}
+	})
+
+	t.Run("invalid api key returns 401", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+		r := gin.New()
+		r.Use(RequestID(), Auth(store, logger))
+		r.GET("/data", func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/data", nil)
+		req.Header.Set(HeaderAPIKey, "wrong-secret")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401, got %d", rec.Code)
+		}
+		var body map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["error"] != "invalid api key" {
+			t.Fatalf("unexpected body: %s (%v)", rec.Body.String(), err)
+		}
+	})
+
+	t.Run("unexpected store error returns 500 without leaking api key", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+		r := gin.New()
+		r.Use(RequestID(), Auth(failingAuthStore{err: errors.New("backend unavailable")}, logger))
+		r.GET("/data", func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/data", nil)
+		req.Header.Set(HeaderAPIKey, "top-secret-caller-key")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500, got %d", rec.Code)
+		}
+		if strings.Contains(buf.String(), "top-secret-caller-key") {
+			t.Fatalf("error log leaked raw API key: %s", buf.String())
+		}
+		if !strings.Contains(buf.String(), "backend unavailable") {
+			t.Fatalf("expected backend error in log, got %s", buf.String())
+		}
+	})
+
+	t.Run("valid api key populates context and logs tenant_id without key", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+		var gotID, gotTier string
+		r := gin.New()
+		r.Use(RequestID(), AccessLogger(logger), Auth(store, logger))
+		r.GET("/data", func(c *gin.Context) {
+			gotID, _ = TenantIDFromContext(c.Request.Context())
+			gotTier, _ = TenantTierFromContext(c.Request.Context())
+			c.Status(http.StatusOK)
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/data", nil)
+		req.Header.Set(HeaderAPIKey, "dev-free-key")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+		if gotID != "tenant-alpha" || gotTier != "free" {
+			t.Fatalf("expected tenant-alpha/free in context, got %q/%q", gotID, gotTier)
+		}
+		if strings.Contains(buf.String(), "dev-free-key") {
+			t.Fatalf("access log leaked API key: %s", buf.String())
+		}
+		if !strings.Contains(buf.String(), `"tenant_id":"tenant-alpha"`) {
+			t.Fatalf("expected tenant_id in access log, got %s", buf.String())
+		}
+	})
+}
+
+func TestRateLimitMiddleware(t *testing.T) {
+	t.Run("allowed decision sets quota headers and continues", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+		lim := &stubLimiter{
+			decision: ratelimit.Decision{Allowed: true, Limit: 5, Remaining: 4},
+		}
+
+		called := false
+		r := gin.New()
+		r.Use(func(c *gin.Context) {
+			ctx := WithTenantID(c.Request.Context(), "tenant-alpha")
+			ctx = WithTenantTier(ctx, "free")
+			c.Request = c.Request.WithContext(ctx)
+			c.Next()
+		})
+		r.Use(RateLimit(lim, logger))
+		r.GET("/data", func(c *gin.Context) {
+			called = true
+			c.Status(http.StatusOK)
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/data", nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if !called || rec.Code != http.StatusOK {
+			t.Fatalf("expected handler execution and 200, got called=%v status=%d", called, rec.Code)
+		}
+		if rec.Header().Get(HeaderRateLimitLimit) != "5" {
+			t.Fatalf("expected X-RateLimit-Limit 5, got %q", rec.Header().Get(HeaderRateLimitLimit))
+		}
+		if rec.Header().Get(HeaderRateLimitRemaining) != "4" {
+			t.Fatalf("expected X-RateLimit-Remaining 4, got %q", rec.Header().Get(HeaderRateLimitRemaining))
+		}
+		if rec.Header().Get(HeaderRetryAfter) != "" {
+			t.Fatalf("expected empty Retry-After on allowed request, got %q", rec.Header().Get(HeaderRetryAfter))
+		}
+	})
+
+	t.Run("denied decision rounds Retry-After up and aborts with 429", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			retryAfter time.Duration
+			wantHeader string
+		}{
+			{name: "sub-second rounds up to 1", retryAfter: 250 * time.Millisecond, wantHeader: "1"},
+			{name: "1.5s rounds up to 2", retryAfter: 1500 * time.Millisecond, wantHeader: "2"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var buf bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&buf, nil))
+				lim := &stubLimiter{
+					decision: ratelimit.Decision{Allowed: false, Limit: 5, Remaining: 0, RetryAfter: tc.retryAfter},
+				}
+
+				called := false
+				r := gin.New()
+				r.Use(func(c *gin.Context) {
+					ctx := WithTenantID(c.Request.Context(), "tenant-alpha")
+					ctx = WithTenantTier(ctx, "free")
+					c.Request = c.Request.WithContext(ctx)
+					c.Next()
+				})
+				r.Use(RateLimit(lim, logger))
+				r.GET("/data", func(c *gin.Context) {
+					called = true
+					c.Status(http.StatusOK)
+				})
+
+				req := httptest.NewRequest(http.MethodGet, "/data", nil)
+				rec := httptest.NewRecorder()
+				r.ServeHTTP(rec, req)
+
+				if called {
+					t.Fatal("downstream handler should not run on 429")
+				}
+				if rec.Code != http.StatusTooManyRequests {
+					t.Fatalf("expected 429, got %d", rec.Code)
+				}
+				if rec.Header().Get(HeaderRateLimitLimit) != "5" || rec.Header().Get(HeaderRateLimitRemaining) != "0" {
+					t.Fatalf("unexpected quota headers: limit=%q rem=%q", rec.Header().Get(HeaderRateLimitLimit), rec.Header().Get(HeaderRateLimitRemaining))
+				}
+				if rec.Header().Get(HeaderRetryAfter) != tc.wantHeader {
+					t.Fatalf("expected Retry-After %q, got %q", tc.wantHeader, rec.Header().Get(HeaderRetryAfter))
+				}
+			})
+		}
+	})
+
+	t.Run("missing tenant context returns 500", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+		lim := &stubLimiter{}
+
+		r := gin.New()
+		r.Use(RateLimit(lim, logger))
+		r.GET("/data", func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/data", nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500, got %d", rec.Code)
+		}
+		if lim.calls != 0 {
+			t.Fatalf("expected limiter not to be called without tenant context, got %d calls", lim.calls)
+		}
+	})
+
+	t.Run("limiter error returns 500 and logs", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+		lim := &stubLimiter{err: errors.New("limiter broken")}
+
+		r := gin.New()
+		r.Use(func(c *gin.Context) {
+			ctx := WithTenantID(c.Request.Context(), "tenant-alpha")
+			ctx = WithTenantTier(ctx, "free")
+			c.Request = c.Request.WithContext(ctx)
+			c.Next()
+		})
+		r.Use(RateLimit(lim, logger))
+		r.GET("/data", func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/data", nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500, got %d", rec.Code)
+		}
+		if !strings.Contains(buf.String(), "limiter broken") {
+			t.Fatalf("expected limiter error logged, got %s", buf.String())
+		}
+	})
+}
+
+func TestAuthBeforeRateLimit(t *testing.T) {
+	store, err := auth.NewStaticStore([]config.TenantConfig{
+		{
+			ID:           "tenant-alpha",
+			Tier:         "free",
+			APIKeySHA256: auth.HashAPIKey("dev-free-key"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewStaticStore: %v", err)
+	}
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	lim := &stubLimiter{
+		decision: ratelimit.Decision{Allowed: true, Limit: 5, Remaining: 4},
+	}
+
+	r := gin.New()
+	r.Use(RequestID(), Auth(store, logger), RateLimit(lim, logger))
+	r.GET("/data", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	// Missing and invalid keys must abort at Auth without touching RateLimit.
+	for _, key := range []string{"", "bad-key"} {
+		req := httptest.NewRequest(http.MethodGet, "/data", nil)
+		if key != "" {
+			req.Header.Set(HeaderAPIKey, key)
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for key %q, got %d", key, rec.Code)
+		}
+	}
+	if lim.calls != 0 {
+		t.Fatalf("expected 0 limiter calls for unauthenticated traffic, got %d", lim.calls)
+	}
+
+	// Valid key passes Auth and invokes RateLimit with resolved tenant & tier.
+	req := httptest.NewRequest(http.MethodGet, "/data", nil)
+	req.Header.Set(HeaderAPIKey, "dev-free-key")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if lim.calls != 1 || lim.lastID != "tenant-alpha" || lim.lastTier != "free" {
+		t.Fatalf("unexpected limiter call state: %+v", lim)
+	}
 }
 
