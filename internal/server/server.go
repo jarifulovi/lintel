@@ -1,0 +1,207 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"slices"
+
+	"github.com/gin-gonic/gin"
+
+	"lintel/internal/config"
+	"lintel/internal/middleware"
+	"lintel/internal/observability"
+	"lintel/internal/proxy"
+)
+
+const defaultProxyBufferSize = 32 * 1024
+
+// Server coordinates the HTTP listener, Gin router, reverse proxies, and graceful shutdown.
+type Server struct {
+	cfg        *config.Config
+	logger     *slog.Logger
+	router     *gin.Engine
+	httpServer *http.Server
+	readiness  *observability.Readiness
+	transports []*http.Transport
+}
+
+// New validates cfg and wires the Gin router, middleware stack, probes, and upstream proxies.
+func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
+	if cfg == nil {
+		return nil, errors.New("server: config must not be nil")
+	}
+	if logger == nil {
+		return nil, errors.New("server: logger must not be nil")
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("server: invalid config: %w", err)
+	}
+
+	gin.SetMode(gin.ReleaseMode)
+	router := gin.New()
+	router.Use(middleware.RequestID(), middleware.Recovery(logger))
+	router.NoRoute(func(c *gin.Context) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+	})
+
+	readiness := observability.NewReadiness(false)
+	router.GET("/healthz", observability.HealthzHandler())
+	router.GET("/readyz", observability.ReadyzHandler(readiness))
+
+	proxyGroup := router.Group("")
+	proxyGroup.Use(middleware.AccessLogger(logger), middleware.BodyLimit(cfg.Server.MaxBodyBytes))
+
+	bufferPool := proxy.NewBufferPool(defaultProxyBufferSize)
+	transports, err := registerUpstreams(proxyGroup, cfg.Upstreams, bufferPool, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	httpServer := &http.Server{
+		Addr:              cfg.Server.Addr,
+		Handler:           router,
+		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout,
+		WriteTimeout:      cfg.Server.WriteTimeout,
+		IdleTimeout:       cfg.Server.IdleTimeout,
+	}
+
+	return &Server{
+		cfg:        cfg,
+		logger:     logger,
+		router:     router,
+		httpServer: httpServer,
+		readiness:  readiness,
+		transports: transports,
+	}, nil
+}
+
+func registerUpstreams(
+	group *gin.RouterGroup,
+	upstreams map[string]config.UpstreamConfig,
+	bufferPool httputil.BufferPool,
+	logger *slog.Logger,
+) ([]*http.Transport, error) {
+	names := make([]string, 0, len(upstreams))
+	for name := range upstreams {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	transports := make([]*http.Transport, 0, len(names))
+	for _, name := range names {
+		u := upstreams[name]
+		targetURL, err := url.Parse(u.Target)
+		if err != nil {
+			return nil, fmt.Errorf("server: parse upstream %q target: %w", name, err)
+		}
+
+		resolver, err := proxy.NewStaticResolver(targetURL)
+		if err != nil {
+			return nil, fmt.Errorf("server: build resolver for upstream %q: %w", name, err)
+		}
+
+		transport := proxy.NewTransport(u.ResponseHeaderTimeout)
+		transports = append(transports, transport)
+
+		handler, err := proxy.NewHandler(name, u.StripPrefix, resolver, transport, bufferPool, logger)
+		if err != nil {
+			return nil, fmt.Errorf("server: build handler for upstream %q: %w", name, err)
+		}
+
+		if u.Prefix == "/" {
+			group.Any("/*path", handler)
+			continue
+		}
+		group.Any(u.Prefix, handler)
+		group.Any(u.Prefix+"/*path", handler)
+	}
+
+	return transports, nil
+}
+
+// Router returns the underlying Gin engine for in-process testing.
+func (s *Server) Router() *gin.Engine {
+	return s.router
+}
+
+// Readiness returns the server's atomic readiness state handle.
+func (s *Server) Readiness() *observability.Readiness {
+	return s.readiness
+}
+
+// Run binds the configured TCP address and serves until ctx is canceled or a fatal error occurs.
+func (s *Server) Run(ctx context.Context) error {
+	ln, err := net.Listen("tcp", s.httpServer.Addr)
+	if err != nil {
+		return fmt.Errorf("server: listen on %q: %w", s.httpServer.Addr, err)
+	}
+	return s.Serve(ctx, ln)
+}
+
+// Serve accepts connections on ln and executes ordered graceful shutdown when ctx is canceled.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	if ln == nil {
+		return errors.New("server: listener must not be nil")
+	}
+
+	s.readiness.SetReady(true)
+	s.logger.Info("gateway listening", slog.String("addr", ln.Addr().String()))
+
+	errCh := make(chan error, 1)
+	go func() {
+		err := s.httpServer.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		errCh <- err
+	}()
+
+	select {
+	case err := <-errCh:
+		s.readiness.SetReady(false)
+		s.closeIdleConnections()
+		return err
+	case <-ctx.Done():
+		s.logger.Info("shutdown signal received")
+		return s.shutdown(errCh)
+	}
+}
+
+func (s *Server) shutdown(errCh <-chan error) error {
+	// 1. Flip readiness so load balancers stop routing new traffic.
+	s.readiness.SetReady(false)
+
+	// 2. Drain active HTTP/proxy requests within shutdown_timeout.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.Server.ShutdownTimeout)
+	defer cancel()
+
+	shutdownErr := s.httpServer.Shutdown(shutdownCtx)
+	serveErr := <-errCh
+
+	// 3. Reserved hook for Milestone 2 background worker cancellation (e.g., rate-limiter TTL ticker).
+
+	// 4. Release idle upstream TCP connections.
+	s.closeIdleConnections()
+
+	if shutdownErr != nil {
+		return fmt.Errorf("server: graceful shutdown: %w", shutdownErr)
+	}
+	if serveErr != nil {
+		return fmt.Errorf("server: serve loop: %w", serveErr)
+	}
+
+	s.logger.Info("gateway stopped cleanly")
+	return nil
+}
+
+func (s *Server) closeIdleConnections() {
+	for _, t := range s.transports {
+		t.CloseIdleConnections()
+	}
+}
