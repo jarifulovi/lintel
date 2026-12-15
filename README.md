@@ -183,6 +183,14 @@ Observed via `make bench` on `linux/amd64` (`Intel(R) Core(TM) i7-8665U CPU @ 1.
 | `BenchmarkMetrics_RecordHTTPRequest-8` | 16,305,631 | `74.22 ns/op` | `0 B/op` | `0 allocs/op` |
 | `BenchmarkMetrics_ParallelRecordHTTPRequest-8` | 9,706,209 | `129.6 ns/op` | `0 B/op` | `0 allocs/op` |
 
+### Observed Memory Footprint
+
+Measured via `/proc/<pid>/status` (`VmRSS` / `VmHWM`) during 5s, 32-worker `./simulator -mode load` runs on `linux/amd64` (8 threads, stdout discarded):
+
+- **Idle:** ~`11.2 MB` RSS
+- **Peak under load:** ~`20.3 MB` (`429` shedding) / ~`21.3 MB` (`200` proxy + BFF fan-out), staying flat across subsequent runs
+- Actual RSS varies slightly with `GOMAXPROCS`, `GOGC`, active tenant count, and in-flight buffers; set `GOMEMLIMIT` to enforce a hard ceiling in constrained containers.
+
 ### Live Chaos Simulation & `/metrics` Proof
 
 Observed from a live run of `./mock-upstream` + `./lintel` + `./simulator -mode chaos -duration 10s -workers 6` (with `failure_threshold: 3`, `cooldown: 2s`, `half_open_max_probes: 1`):
