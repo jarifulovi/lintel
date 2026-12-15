@@ -20,8 +20,9 @@ const (
 	HeaderRetryAfter = "Retry-After"
 )
 
-// RateLimit enforces per-tenant quotas via limiter and attaches standard rate-limit headers.
-func RateLimit(limiter ratelimit.Limiter, logger *slog.Logger) gin.HandlerFunc {
+// RateLimit enforces per-tenant quotas via limiter, attaches standard rate-limit headers,
+// and optionally notifies onReject when a request is throttled with 429.
+func RateLimit(limiter ratelimit.Limiter, logger *slog.Logger, onReject func(tier, tenantID string)) gin.HandlerFunc {
 	if limiter == nil {
 		panic("middleware: RateLimit requires non-nil limiter")
 	}
@@ -58,6 +59,9 @@ func RateLimit(limiter ratelimit.Limiter, logger *slog.Logger) gin.HandlerFunc {
 		c.Writer.Header().Set(HeaderRateLimitRemaining, strconv.Itoa(decision.Remaining))
 
 		if !decision.Allowed {
+			if onReject != nil {
+				onReject(tier, tenantID)
+			}
 			retryAfterSec := max(1, int(math.Ceil(decision.RetryAfter.Seconds())))
 			c.Writer.Header().Set(HeaderRetryAfter, strconv.Itoa(retryAfterSec))
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "rate limit exceeded"})

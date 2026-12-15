@@ -18,6 +18,7 @@ import (
 
 	"lintel/internal/auth"
 	"lintel/internal/config"
+	"lintel/internal/observability"
 	"lintel/internal/ratelimit"
 )
 
@@ -457,7 +458,10 @@ func TestRateLimitMiddleware(t *testing.T) {
 			c.Request = c.Request.WithContext(ctx)
 			c.Next()
 		})
-		r.Use(RateLimit(lim, logger))
+		rejected := false
+		r.Use(RateLimit(lim, logger, func(_, _ string) {
+			rejected = true
+		}))
 		r.GET("/data", func(c *gin.Context) {
 			called = true
 			c.Status(http.StatusOK)
@@ -466,6 +470,10 @@ func TestRateLimitMiddleware(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/data", nil)
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
+
+		if rejected {
+			t.Fatal("onReject must not fire on allowed request")
+		}
 
 		if !called || rec.Code != http.StatusOK {
 			t.Fatalf("expected handler execution and 200, got called=%v status=%d", called, rec.Code)
@@ -499,6 +507,7 @@ func TestRateLimitMiddleware(t *testing.T) {
 					decision: ratelimit.Decision{Allowed: false, Limit: 5, Remaining: 0, RetryAfter: tc.retryAfter},
 				}
 
+				var rejectedTier, rejectedTenant string
 				called := false
 				r := gin.New()
 				r.Use(func(c *gin.Context) {
@@ -507,7 +516,10 @@ func TestRateLimitMiddleware(t *testing.T) {
 					c.Request = c.Request.WithContext(ctx)
 					c.Next()
 				})
-				r.Use(RateLimit(lim, logger))
+				r.Use(RateLimit(lim, logger, func(tier, tenantID string) {
+					rejectedTier = tier
+					rejectedTenant = tenantID
+				}))
 				r.GET("/data", func(c *gin.Context) {
 					called = true
 					c.Status(http.StatusOK)
@@ -519,6 +531,9 @@ func TestRateLimitMiddleware(t *testing.T) {
 
 				if called {
 					t.Fatal("downstream handler should not run on 429")
+				}
+				if rejectedTier != "free" || rejectedTenant != "tenant-alpha" {
+					t.Fatalf("expected onReject('free', 'tenant-alpha'), got (%q, %q)", rejectedTier, rejectedTenant)
 				}
 				if rec.Code != http.StatusTooManyRequests {
 					t.Fatalf("expected 429, got %d", rec.Code)
@@ -539,7 +554,7 @@ func TestRateLimitMiddleware(t *testing.T) {
 		lim := &stubLimiter{}
 
 		r := gin.New()
-		r.Use(RateLimit(lim, logger))
+		r.Use(RateLimit(lim, logger, nil))
 		r.GET("/data", func(c *gin.Context) {
 			c.Status(http.StatusOK)
 		})
@@ -568,7 +583,7 @@ func TestRateLimitMiddleware(t *testing.T) {
 			c.Request = c.Request.WithContext(ctx)
 			c.Next()
 		})
-		r.Use(RateLimit(lim, logger))
+		r.Use(RateLimit(lim, logger, nil))
 		r.GET("/data", func(c *gin.Context) {
 			c.Status(http.StatusOK)
 		})
@@ -605,7 +620,7 @@ func TestAuthBeforeRateLimit(t *testing.T) {
 	}
 
 	r := gin.New()
-	r.Use(RequestID(), Auth(store, logger), RateLimit(lim, logger))
+	r.Use(RequestID(), Auth(store, logger), RateLimit(lim, logger, nil))
 	r.GET("/data", func(c *gin.Context) {
 		c.Status(http.StatusOK)
 	})
@@ -638,6 +653,37 @@ func TestAuthBeforeRateLimit(t *testing.T) {
 	}
 	if lim.calls != 1 || lim.lastID != "tenant-alpha" || lim.lastTier != "free" {
 		t.Fatalf("unexpected limiter call state: %+v", lim)
+	}
+}
+
+func TestMetricsMiddleware(t *testing.T) {
+	m := observability.NewMetrics(true)
+	r := gin.New()
+	r.Use(Metrics(m))
+	r.GET("/api/v1/users/:id", func(c *gin.Context) {
+		c.Request = c.Request.WithContext(WithTenantID(c.Request.Context(), "tenant-beta"))
+		c.Status(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/users/42", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+
+	var buf bytes.Buffer
+	if err := m.WritePrometheus(&buf); err != nil {
+		t.Fatalf("WritePrometheus: %v", err)
+	}
+	out := buf.String()
+
+	if !strings.Contains(out, `lintel_http_requests_total{method="GET",route="/api/v1/users/:id",status="200",tenant="tenant-beta"} 1`) {
+		t.Fatalf("expected recorded request metric in:\n%s", out)
+	}
+	if !strings.Contains(out, `lintel_http_request_duration_seconds_count{route="/api/v1/users/:id"} 1`) {
+		t.Fatalf("expected recorded duration histogram in:\n%s", out)
 	}
 }
 

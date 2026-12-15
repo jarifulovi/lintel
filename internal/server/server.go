@@ -33,6 +33,7 @@ type Server struct {
 	router      *gin.Engine
 	httpServer  *http.Server
 	readiness   *observability.Readiness
+	metrics     *observability.Metrics
 	rateLimiter *ratelimit.MemoryStore
 	transports  []*http.Transport
 }
@@ -66,20 +67,23 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 		return nil, fmt.Errorf("server: init rate limiter: %w", err)
 	}
 
+	metrics := observability.NewMetrics(cfg.Metrics.IncludeTenantLabel)
 	readiness := observability.NewReadiness(false)
 	router.GET("/healthz", observability.HealthzHandler())
 	router.GET("/readyz", observability.ReadyzHandler(readiness))
+	router.GET("/metrics", observability.MetricsHandler(metrics))
 
 	proxyGroup := router.Group("")
 	proxyGroup.Use(
 		middleware.AccessLogger(logger),
+		middleware.Metrics(metrics),
 		middleware.BodyLimit(cfg.Server.MaxBodyBytes),
 		middleware.Auth(authStore, logger),
-		middleware.RateLimit(rateLimiter, logger),
+		middleware.RateLimit(rateLimiter, logger, metrics.RecordRateLimitRejection),
 	)
 
 	bufferPool := proxy.NewBufferPool(defaultProxyBufferSize)
-	transports, registered, err := registerUpstreams(proxyGroup, cfg.Upstreams, bufferPool, logger)
+	transports, registered, err := registerUpstreams(proxyGroup, cfg.Upstreams, bufferPool, metrics, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -102,6 +106,7 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 		router:      router,
 		httpServer:  httpServer,
 		readiness:   readiness,
+		metrics:     metrics,
 		rateLimiter: rateLimiter,
 		transports:  transports,
 	}, nil
@@ -116,6 +121,7 @@ func registerUpstreams(
 	group *gin.RouterGroup,
 	upstreams map[string]config.UpstreamConfig,
 	bufferPool httputil.BufferPool,
+	metrics *observability.Metrics,
 	logger *slog.Logger,
 ) ([]*http.Transport, map[string]registeredUpstream, error) {
 	names := make([]string, 0, len(upstreams))
@@ -143,6 +149,8 @@ func registerUpstreams(
 			Cooldown:          u.CircuitBreaker.Cooldown,
 			HalfOpenMaxProbes: u.CircuitBreaker.HalfOpenMaxProbes,
 		}, func(upstream string, from, to circuitbreaker.State) {
+			metrics.SetBreakerState(upstream, int(to))
+			metrics.RecordBreakerTransition(upstream, from.String(), to.String())
 			logger.Warn(
 				"circuit breaker state transition",
 				slog.String("upstream", upstream),
@@ -153,6 +161,7 @@ func registerUpstreams(
 		if err != nil {
 			return nil, nil, fmt.Errorf("server: build circuit breaker for upstream %q: %w", name, err)
 		}
+		metrics.SetBreakerState(name, int(circuitbreaker.StateClosed))
 
 		transport := proxy.NewTransport(u.ResponseHeaderTimeout)
 		transports = append(transports, transport)
@@ -230,6 +239,11 @@ func (s *Server) Router() *gin.Engine {
 // Readiness returns the server's atomic readiness state handle.
 func (s *Server) Readiness() *observability.Readiness {
 	return s.readiness
+}
+
+// Metrics returns the server's Prometheus metrics collector.
+func (s *Server) Metrics() *observability.Metrics {
+	return s.metrics
 }
 
 // Run binds the configured TCP address and serves until ctx is canceled or a fatal error occurs.

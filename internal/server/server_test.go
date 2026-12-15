@@ -679,3 +679,104 @@ func TestServer_DashboardBFF(t *testing.T) {
 	})
 }
 
+func TestServer_MetricsEndpoint(t *testing.T) {
+	users := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"1"}`))
+	}))
+	defer users.Close()
+
+	orders := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer orders.Close()
+
+	cfg := newTestConfig(users.URL, orders.URL, 1024)
+	cfg.Metrics.IncludeTenantLabel = true
+	ordersCfg := cfg.Upstreams["orders"]
+	ordersCfg.CircuitBreaker = config.CircuitBreakerConfig{
+		FailureThreshold:  2,
+		Cooldown:          time.Minute,
+		HalfOpenMaxProbes: 1,
+	}
+	cfg.Upstreams["orders"] = ordersCfg
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	srv, err := New(cfg, logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	scrape := func() string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /metrics: expected 200 without API key, got %d", rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	initial := scrape()
+	if !strings.Contains(initial, `lintel_circuit_breaker_state{upstream="orders"} 0`) ||
+		!strings.Contains(initial, `lintel_circuit_breaker_state{upstream="users"} 0`) {
+		t.Fatalf("expected initial closed breaker gauges in:\n%s", initial)
+	}
+
+	// 1) Unauthenticated request -> 401.
+	unauthReq := httptest.NewRequest(http.MethodGet, "/api/v1/users/1", nil)
+	unauthRec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", unauthRec.Code)
+	}
+
+	// 2) Free tenant burst (5x 200) + 1x 429.
+	for i := range 6 {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/users/1", nil)
+		req.Header.Set(middleware.HeaderAPIKey, testFreeKey)
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+		if i < 5 && rec.Code != http.StatusOK {
+			t.Fatalf("free request %d: expected 200, got %d", i+1, rec.Code)
+		}
+		if i == 5 && rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("free request 6: expected 429, got %d", rec.Code)
+		}
+	}
+
+	// 3) Trip orders circuit breaker (2x 500) + 1x 503.
+	for i := range 3 {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/orders/1", nil)
+		req.Header.Set(middleware.HeaderAPIKey, testProKey)
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+		if i < 2 && rec.Code != http.StatusInternalServerError {
+			t.Fatalf("orders request %d: expected 500, got %d", i+1, rec.Code)
+		}
+		if i == 2 && rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("orders request 3: expected 503, got %d", rec.Code)
+		}
+	}
+
+	body := scrape()
+	expected := []string{
+		`lintel_http_requests_total{method="GET",route="/api/v1/users/*path",status="401",tenant="anonymous"} 1`,
+		`lintel_http_requests_total{method="GET",route="/api/v1/users/*path",status="200",tenant="tenant-alpha"} 5`,
+		`lintel_http_requests_total{method="GET",route="/api/v1/users/*path",status="429",tenant="tenant-alpha"} 1`,
+		`lintel_http_requests_total{method="GET",route="/api/v1/orders/*path",status="500",tenant="tenant-beta"} 2`,
+		`lintel_http_requests_total{method="GET",route="/api/v1/orders/*path",status="503",tenant="tenant-beta"} 1`,
+		`lintel_rate_limit_rejected_total{tier="free",tenant="tenant-alpha"} 1`,
+		`lintel_circuit_breaker_state{upstream="orders"} 1`,
+		`lintel_circuit_breaker_state{upstream="users"} 0`,
+		`lintel_circuit_breaker_transitions_total{upstream="orders",from="closed",to="open"} 1`,
+	}
+	for _, line := range expected {
+		if !strings.Contains(body, line) {
+			t.Fatalf("expected /metrics to contain %q\nfull body:\n%s", line, body)
+		}
+	}
+}
+
