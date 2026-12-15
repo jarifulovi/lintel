@@ -109,9 +109,9 @@ func validTestConfig() Config {
 }
 
 func TestLoad_ExampleConfig(t *testing.T) {
-	cfg, err := Load(filepath.Join("..", "..", "config.example.yaml"))
+	cfg, err := Load(filepath.Join("..", "..", "configs", "config.example.yaml"))
 	if err != nil {
-		t.Fatalf("Load(config.example.yaml) unexpected error: %v", err)
+		t.Fatalf("Load(configs/config.example.yaml) unexpected error: %v", err)
 	}
 
 	if cfg.Server.Addr != ":8080" {
@@ -158,6 +158,9 @@ func TestLoad_ExampleConfig(t *testing.T) {
 	}
 	if cfg.Aggregator.DashboardTimeout != 2*time.Second {
 		t.Fatalf("expected dashboard_timeout 2s, got %v", cfg.Aggregator.DashboardTimeout)
+	}
+	if !cfg.Metrics.IncludeTenantLabel {
+		t.Fatal("expected metrics.include_tenant_label true in config.example.yaml")
 	}
 }
 

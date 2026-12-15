@@ -51,3 +51,6 @@ upstreams:
 aggregator:
   dashboard_timeout: 2s
 
+metrics:
+  include_tenant_label: true
+
