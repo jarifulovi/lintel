@@ -61,13 +61,26 @@ func newTestConfig(usersURL, ordersURL string, maxBodyBytes int64) *config.Confi
 				StripPrefix:           "/api/v1",
 				Target:                usersURL,
 				ResponseHeaderTimeout: 2 * time.Second,
+				CircuitBreaker: config.CircuitBreakerConfig{
+					FailureThreshold:  5,
+					Cooldown:          15 * time.Second,
+					HalfOpenMaxProbes: 2,
+				},
 			},
 			"orders": {
 				Prefix:                "/api/v1/orders",
 				StripPrefix:           "/api/v1",
 				Target:                ordersURL,
 				ResponseHeaderTimeout: 2 * time.Second,
+				CircuitBreaker: config.CircuitBreakerConfig{
+					FailureThreshold:  5,
+					Cooldown:          15 * time.Second,
+					HalfOpenMaxProbes: 2,
+				},
 			},
+		},
+		Aggregator: config.AggregatorConfig{
+			DashboardTimeout: 2 * time.Second,
 		},
 	}
 }

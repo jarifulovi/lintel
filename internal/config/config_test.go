@@ -53,7 +53,22 @@ upstreams:
     strip_prefix: "/api/v1"
     target: "http://localhost:9001"
     response_header_timeout: 3s
+    circuit_breaker:
+      failure_threshold: 5
+      cooldown: 15s
+      half_open_max_probes: 2
+
+aggregator:
+  dashboard_timeout: 2s
 `
+}
+
+func defaultTestBreaker() CircuitBreakerConfig {
+	return CircuitBreakerConfig{
+		FailureThreshold:  5,
+		Cooldown:          15 * time.Second,
+		HalfOpenMaxProbes: 2,
+	}
 }
 
 func validTestConfig() Config {
@@ -84,7 +99,11 @@ func validTestConfig() Config {
 				StripPrefix:           "/api/v1",
 				Target:                "http://localhost:9001",
 				ResponseHeaderTimeout: 3 * time.Second,
+				CircuitBreaker:        defaultTestBreaker(),
 			},
+		},
+		Aggregator: AggregatorConfig{
+			DashboardTimeout: 2 * time.Second,
 		},
 	}
 }
@@ -117,6 +136,9 @@ func TestLoad_ExampleConfig(t *testing.T) {
 	}
 	if users.ResponseHeaderTimeout != 3*time.Second {
 		t.Fatalf("expected users response_header_timeout 3s, got %v", users.ResponseHeaderTimeout)
+	}
+	if users.CircuitBreaker.FailureThreshold != 5 || users.CircuitBreaker.Cooldown != 15*time.Second || users.CircuitBreaker.HalfOpenMaxProbes != 2 {
+		t.Fatalf("unexpected users circuit_breaker config: %+v", users.CircuitBreaker)
 	}
 
 	if _, ok := cfg.Upstreams["orders"]; !ok {
@@ -247,6 +269,7 @@ func TestValidate_UpstreamErrors(t *testing.T) {
 					Prefix:                "api/v1/users",
 					Target:                "http://localhost:9001",
 					ResponseHeaderTimeout: 3 * time.Second,
+					CircuitBreaker:        defaultTestBreaker(),
 				},
 			},
 		},
@@ -257,6 +280,7 @@ func TestValidate_UpstreamErrors(t *testing.T) {
 					Prefix:                "/api/v1/users/",
 					Target:                "http://localhost:9001",
 					ResponseHeaderTimeout: 3 * time.Second,
+					CircuitBreaker:        defaultTestBreaker(),
 				},
 			},
 		},
@@ -267,11 +291,13 @@ func TestValidate_UpstreamErrors(t *testing.T) {
 					Prefix:                "/api/v1/shared",
 					Target:                "http://localhost:9001",
 					ResponseHeaderTimeout: 3 * time.Second,
+					CircuitBreaker:        defaultTestBreaker(),
 				},
 				"orders": {
 					Prefix:                "/api/v1/shared",
 					Target:                "http://localhost:9002",
 					ResponseHeaderTimeout: 3 * time.Second,
+					CircuitBreaker:        defaultTestBreaker(),
 				},
 			},
 		},
@@ -283,6 +309,7 @@ func TestValidate_UpstreamErrors(t *testing.T) {
 					StripPrefix:           "/api/v2",
 					Target:                "http://localhost:9001",
 					ResponseHeaderTimeout: 3 * time.Second,
+					CircuitBreaker:        defaultTestBreaker(),
 				},
 			},
 		},
@@ -294,6 +321,7 @@ func TestValidate_UpstreamErrors(t *testing.T) {
 					StripPrefix:           "/api",
 					Target:                "http://localhost:9001",
 					ResponseHeaderTimeout: 3 * time.Second,
+					CircuitBreaker:        defaultTestBreaker(),
 				},
 			},
 		},
@@ -305,6 +333,7 @@ func TestValidate_UpstreamErrors(t *testing.T) {
 					StripPrefix:           "/",
 					Target:                "http://localhost:9001",
 					ResponseHeaderTimeout: 3 * time.Second,
+					CircuitBreaker:        defaultTestBreaker(),
 				},
 			},
 		},
@@ -316,6 +345,7 @@ func TestValidate_UpstreamErrors(t *testing.T) {
 					StripPrefix:           "/api/v1/",
 					Target:                "http://localhost:9001",
 					ResponseHeaderTimeout: 3 * time.Second,
+					CircuitBreaker:        defaultTestBreaker(),
 				},
 			},
 		},
@@ -326,6 +356,7 @@ func TestValidate_UpstreamErrors(t *testing.T) {
 					Prefix:                "/api/v1/users",
 					Target:                "http://",
 					ResponseHeaderTimeout: 3 * time.Second,
+					CircuitBreaker:        defaultTestBreaker(),
 				},
 			},
 		},
@@ -336,6 +367,7 @@ func TestValidate_UpstreamErrors(t *testing.T) {
 					Prefix:                "/api/v1/users",
 					Target:                "ftp://localhost:9001",
 					ResponseHeaderTimeout: 3 * time.Second,
+					CircuitBreaker:        defaultTestBreaker(),
 				},
 			},
 		},
@@ -346,6 +378,7 @@ func TestValidate_UpstreamErrors(t *testing.T) {
 					Prefix:                "/api/v1/users",
 					Target:                "http://localhost:9001?foo=bar",
 					ResponseHeaderTimeout: 3 * time.Second,
+					CircuitBreaker:        defaultTestBreaker(),
 				},
 			},
 		},
@@ -356,6 +389,7 @@ func TestValidate_UpstreamErrors(t *testing.T) {
 					Prefix:                "/api/v1/users",
 					Target:                "http://localhost:9001",
 					ResponseHeaderTimeout: 0,
+					CircuitBreaker:        defaultTestBreaker(),
 				},
 			},
 		},
@@ -380,6 +414,7 @@ func TestValidate_OptionalStripPrefix(t *testing.T) {
 			StripPrefix:           "",
 			Target:                "https://users.internal:9443",
 			ResponseHeaderTimeout: 3 * time.Second,
+			CircuitBreaker:        defaultTestBreaker(),
 		},
 	}
 
@@ -541,6 +576,74 @@ func TestValidate_TenantErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := validTestConfig()
 			cfg.Tenants = tc.tenants
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidate_CircuitBreakerErrors(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*CircuitBreakerConfig)
+	}{
+		{
+			name: "zero failure_threshold",
+			mutate: func(cb *CircuitBreakerConfig) {
+				cb.FailureThreshold = 0
+			},
+		},
+		{
+			name: "negative failure_threshold",
+			mutate: func(cb *CircuitBreakerConfig) {
+				cb.FailureThreshold = -1
+			},
+		},
+		{
+			name: "zero cooldown",
+			mutate: func(cb *CircuitBreakerConfig) {
+				cb.Cooldown = 0
+			},
+		},
+		{
+			name: "negative cooldown",
+			mutate: func(cb *CircuitBreakerConfig) {
+				cb.Cooldown = -time.Second
+			},
+		},
+		{
+			name: "zero half_open_max_probes",
+			mutate: func(cb *CircuitBreakerConfig) {
+				cb.HalfOpenMaxProbes = 0
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			u := cfg.Upstreams["users"]
+			tc.mutate(&u.CircuitBreaker)
+			cfg.Upstreams["users"] = u
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidate_AggregatorErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{name: "zero dashboard_timeout", timeout: 0},
+		{name: "negative dashboard_timeout", timeout: -time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			cfg.Aggregator.DashboardTimeout = tc.timeout
 			if err := cfg.Validate(); err == nil {
 				t.Fatalf("expected validation error for %s, got nil", tc.name)
 			}

@@ -139,6 +139,10 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	if err := c.Aggregator.validate(); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -291,6 +295,30 @@ func validateUpstream(name string, u UpstreamConfig) error {
 		return fmt.Errorf("upstreams.%s.response_header_timeout must be positive", name)
 	}
 
+	if err := u.CircuitBreaker.validate(name); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (cb CircuitBreakerConfig) validate(upstreamName string) error {
+	if cb.FailureThreshold <= 0 {
+		return fmt.Errorf("upstreams.%s.circuit_breaker.failure_threshold must be positive", upstreamName)
+	}
+	if cb.Cooldown <= 0 {
+		return fmt.Errorf("upstreams.%s.circuit_breaker.cooldown must be positive", upstreamName)
+	}
+	if cb.HalfOpenMaxProbes <= 0 {
+		return fmt.Errorf("upstreams.%s.circuit_breaker.half_open_max_probes must be positive", upstreamName)
+	}
+	return nil
+}
+
+func (a AggregatorConfig) validate() error {
+	if a.DashboardTimeout <= 0 {
+		return errors.New("aggregator.dashboard_timeout must be positive")
+	}
 	return nil
 }
 
