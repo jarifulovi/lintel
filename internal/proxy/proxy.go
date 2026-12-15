@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"lintel/internal/circuitbreaker"
 	"lintel/internal/middleware"
 )
 
@@ -184,6 +185,10 @@ func stripPathPrefix(u *url.URL, stripPrefix string) {
 }
 
 func classifyProxyError(err error) (int, string) {
+	if errors.Is(err, circuitbreaker.ErrCircuitOpen) {
+		return http.StatusServiceUnavailable, "service unavailable"
+	}
+
 	var maxBytesErr *http.MaxBytesError
 	if errors.As(err, &maxBytesErr) {
 		return http.StatusRequestEntityTooLarge, "request body too large"

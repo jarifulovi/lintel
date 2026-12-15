@@ -11,11 +11,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"lintel/internal/circuitbreaker"
 	"lintel/internal/middleware"
 )
 
@@ -349,6 +351,227 @@ func TestBufferPool(t *testing.T) {
 	reused := pool.Get()
 	if len(reused) != defaultBufferSize {
 		t.Fatalf("expected pooled buffer length %d, got %d", defaultBufferSize, len(reused))
+	}
+}
+
+func TestProxy_CircuitBreakerTripsAndRecovers(t *testing.T) {
+	var statusCode atomic.Int32
+	statusCode.Store(http.StatusInternalServerError)
+	var upstreamHits atomic.Int64
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(int(statusCode.Load()))
+	}))
+	defer upstream.Close()
+
+	cb, err := circuitbreaker.New("orders", circuitbreaker.Config{
+		FailureThreshold:  3,
+		Cooldown:          50 * time.Millisecond,
+		HalfOpenMaxProbes: 1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("circuitbreaker.New: %v", err)
+	}
+
+	rt, err := NewBreakerTransport(NewTransport(2*time.Second), cb)
+	if err != nil {
+		t.Fatalf("NewBreakerTransport: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	resolver, err := NewStaticResolver(mustParseURL(t, upstream.URL))
+	if err != nil {
+		t.Fatalf("NewStaticResolver: %v", err)
+	}
+	handler, err := NewHandler("orders", "/api/v1", resolver, rt, NewBufferPool(0), newTestLogger(&logBuf))
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	r := gin.New()
+	r.Any("/api/v1/orders/*path", handler)
+
+	// 3 consecutive 500s trip the breaker.
+	for i := range 3 {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/orders/1", nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("request %d: expected 500, got %d", i+1, rec.Code)
+		}
+	}
+	if cb.State() != circuitbreaker.StateOpen {
+		t.Fatalf("expected StateOpen after 3 failures, got %s", cb.State())
+	}
+
+	// 4th request must fail fast with 503 without touching upstream.
+	hitsBeforeOpen := upstreamHits.Load()
+	reqOpen := httptest.NewRequest(http.MethodGet, "/api/v1/orders/1", nil)
+	recOpen := httptest.NewRecorder()
+	r.ServeHTTP(recOpen, reqOpen)
+	if recOpen.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while breaker open, got %d (%s)", recOpen.Code, recOpen.Body.String())
+	}
+	if upstreamHits.Load() != hitsBeforeOpen {
+		t.Fatalf("expected upstream not to be called while open (hits %d != %d)", upstreamHits.Load(), hitsBeforeOpen)
+	}
+
+	// Cooldown expires, probe still receives 500 -> trips back to Open.
+	time.Sleep(60 * time.Millisecond)
+	probeFailReq := httptest.NewRequest(http.MethodGet, "/api/v1/orders/1", nil)
+	probeFailRec := httptest.NewRecorder()
+	r.ServeHTTP(probeFailRec, probeFailReq)
+	if probeFailRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected failing probe to return 500, got %d", probeFailRec.Code)
+	}
+	if cb.State() != circuitbreaker.StateOpen {
+		t.Fatalf("expected StateOpen after failed probe, got %s", cb.State())
+	}
+
+	hitsAfterFailedProbe := upstreamHits.Load()
+	rejectedAgainReq := httptest.NewRequest(http.MethodGet, "/api/v1/orders/1", nil)
+	rejectedAgainRec := httptest.NewRecorder()
+	r.ServeHTTP(rejectedAgainRec, rejectedAgainReq)
+	if rejectedAgainRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 after failed probe, got %d", rejectedAgainRec.Code)
+	}
+	if upstreamHits.Load() != hitsAfterFailedProbe {
+		t.Fatal("expected upstream not to be called after failed probe reopened breaker")
+	}
+
+	// Second cooldown expires with healthy upstream -> Half-Open probe closes breaker.
+	statusCode.Store(http.StatusOK)
+	time.Sleep(60 * time.Millisecond)
+
+	probeOKReq := httptest.NewRequest(http.MethodGet, "/api/v1/orders/1", nil)
+	probeOKRec := httptest.NewRecorder()
+	r.ServeHTTP(probeOKRec, probeOKReq)
+	if probeOKRec.Code != http.StatusOK {
+		t.Fatalf("expected healthy probe 200, got %d", probeOKRec.Code)
+	}
+	if cb.State() != circuitbreaker.StateClosed {
+		t.Fatalf("expected StateClosed after recovery probe, got %s", cb.State())
+	}
+}
+
+func TestProxy_CircuitBreakerIgnores4xx(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/missing") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer upstream.Close()
+
+	cb, err := circuitbreaker.New("users", circuitbreaker.Config{
+		FailureThreshold:  2,
+		Cooldown:          time.Second,
+		HalfOpenMaxProbes: 1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("circuitbreaker.New: %v", err)
+	}
+
+	rt, err := NewBreakerTransport(NewTransport(2*time.Second), cb)
+	if err != nil {
+		t.Fatalf("NewBreakerTransport: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	resolver, err := NewStaticResolver(mustParseURL(t, upstream.URL))
+	if err != nil {
+		t.Fatalf("NewStaticResolver: %v", err)
+	}
+	handler, err := NewHandler("users", "/api/v1", resolver, rt, NewBufferPool(0), newTestLogger(&logBuf))
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	r := gin.New()
+	r.Any("/api/v1/users/*path", handler)
+
+	for i := range 10 {
+		path := "/api/v1/users/bad"
+		wantCode := http.StatusBadRequest
+		if i%2 == 0 {
+			path = "/api/v1/users/missing"
+			wantCode = http.StatusNotFound
+		}
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != wantCode {
+			t.Fatalf("request %d: expected %d, got %d", i, wantCode, rec.Code)
+		}
+	}
+
+	if cb.State() != circuitbreaker.StateClosed {
+		t.Fatalf("expected breaker to remain Closed after 4xx responses, got %s", cb.State())
+	}
+}
+
+func TestProxy_CircuitBreakerIgnoresClientCancelAnd413(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	cb, err := circuitbreaker.New("orders", circuitbreaker.Config{
+		FailureThreshold:  2,
+		Cooldown:          time.Second,
+		HalfOpenMaxProbes: 1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("circuitbreaker.New: %v", err)
+	}
+
+	rt, err := NewBreakerTransport(NewTransport(2*time.Second), cb)
+	if err != nil {
+		t.Fatalf("NewBreakerTransport: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	resolver, err := NewStaticResolver(mustParseURL(t, upstream.URL))
+	if err != nil {
+		t.Fatalf("NewStaticResolver: %v", err)
+	}
+	handler, err := NewHandler("orders", "/api/v1", resolver, rt, NewBufferPool(0), newTestLogger(&logBuf))
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	r := gin.New()
+	r.Use(middleware.BodyLimit(8))
+	r.Any("/api/v1/orders", handler)
+
+	// 4 oversized payloads returning 413 must not trip the breaker.
+	for range 4 {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/orders", strings.NewReader(strings.Repeat("x", 64)))
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("expected 413, got %d", rec.Code)
+		}
+	}
+
+	// 4 pre-canceled RoundTrip requests must not trip the breaker.
+	for range 4 {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstream.URL+"/orders", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext: %v", err)
+		}
+		if _, err := rt.RoundTrip(req); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	}
+
+	if cb.State() != circuitbreaker.StateClosed {
+		t.Fatalf("expected breaker to remain Closed after 413s and client cancels, got %s", cb.State())
 	}
 }
 
