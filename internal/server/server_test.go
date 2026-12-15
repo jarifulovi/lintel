@@ -463,3 +463,219 @@ func TestServer_RateLimitAndTenantIsolation(t *testing.T) {
 	}
 }
 
+func TestServer_CircuitBreakerIsolationAndRecovery(t *testing.T) {
+	users := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"service":"users"}`))
+	}))
+	defer users.Close()
+
+	var ordersStatus atomic.Int32
+	ordersStatus.Store(http.StatusInternalServerError)
+	var ordersHits atomic.Int64
+
+	orders := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ordersHits.Add(1)
+		w.WriteHeader(int(ordersStatus.Load()))
+	}))
+	defer orders.Close()
+
+	cfg := newTestConfig(users.URL, orders.URL, 1024)
+	ordersCfg := cfg.Upstreams["orders"]
+	ordersCfg.CircuitBreaker = config.CircuitBreakerConfig{
+		FailureThreshold:  3,
+		Cooldown:          50 * time.Millisecond,
+		HalfOpenMaxProbes: 1,
+	}
+	cfg.Upstreams["orders"] = ordersCfg
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	srv, err := New(cfg, logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// 3 consecutive 500s on orders trip only the orders breaker.
+	for i := range 3 {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/orders/1", nil)
+		req.Header.Set(middleware.HeaderAPIKey, testProKey)
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("orders failure %d: expected 500, got %d", i+1, rec.Code)
+		}
+	}
+
+	// Next orders call fails fast with 503 without hitting orders upstream.
+	hitsBeforeOpen := ordersHits.Load()
+	openReq := httptest.NewRequest(http.MethodGet, "/api/v1/orders/1", nil)
+	openReq.Header.Set(middleware.HeaderAPIKey, testProKey)
+	openRec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(openRec, openReq)
+	if openRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when orders breaker open, got %d", openRec.Code)
+	}
+	if ordersHits.Load() != hitsBeforeOpen {
+		t.Fatalf("expected orders not to be called when breaker open (got %d, want %d)", ordersHits.Load(), hitsBeforeOpen)
+	}
+
+	// Users upstream remains isolated and healthy (200).
+	usersReq := httptest.NewRequest(http.MethodGet, "/api/v1/users/1", nil)
+	usersReq.Header.Set(middleware.HeaderAPIKey, testProKey)
+	usersRec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(usersRec, usersReq)
+	if usersRec.Code != http.StatusOK {
+		t.Fatalf("expected users upstream unaffected (200), got %d", usersRec.Code)
+	}
+
+	// Cooldown expires and healthy orders recovers.
+	ordersStatus.Store(http.StatusOK)
+	time.Sleep(60 * time.Millisecond)
+
+	recReq := httptest.NewRequest(http.MethodGet, "/api/v1/orders/1", nil)
+	recReq.Header.Set(middleware.HeaderAPIKey, testProKey)
+	recRec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recRec, recReq)
+	if recRec.Code != http.StatusOK {
+		t.Fatalf("expected orders to recover with 200, got %d", recRec.Code)
+	}
+}
+
+func TestServer_DashboardBFF(t *testing.T) {
+	var usersBlockOnCancel atomic.Bool
+	usersCanceled := make(chan struct{})
+	usersStarted := make(chan struct{})
+
+	users := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get(proxy.HeaderTenantID); got != "tenant-beta" {
+			t.Errorf("users expected X-Tenant-Id 'tenant-beta', got %q", got)
+		}
+		if usersBlockOnCancel.Load() {
+			close(usersStarted)
+			<-r.Context().Done()
+			close(usersCanceled)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"42","name":"Ada"}`))
+	}))
+	defer users.Close()
+
+	var ordersStatus atomic.Int32
+	ordersStatus.Store(http.StatusOK)
+	var ordersHits atomic.Int64
+
+	orders := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ordersHits.Add(1)
+		if got := r.Header.Get(proxy.HeaderTenantID); got != "tenant-beta" {
+			t.Errorf("orders expected X-Tenant-Id 'tenant-beta', got %q", got)
+		}
+		if usersBlockOnCancel.Load() {
+			<-usersStarted
+		}
+		status := int(ordersStatus.Load())
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"id":"ord-1"}]`))
+	}))
+	defer orders.Close()
+
+	cfg := newTestConfig(users.URL, orders.URL, 1024)
+	ordersCfg := cfg.Upstreams["orders"]
+	ordersCfg.CircuitBreaker = config.CircuitBreakerConfig{
+		FailureThreshold:  2,
+		Cooldown:          time.Minute,
+		HalfOpenMaxProbes: 1,
+	}
+	cfg.Upstreams["orders"] = ordersCfg
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	srv, err := New(cfg, logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	t.Run("requires authentication", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/42", nil)
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 without API key, got %d", rec.Code)
+		}
+	})
+
+	t.Run("merges users and orders with rate-limit headers", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/42", nil)
+		req.Header.Set(middleware.HeaderAPIKey, testProKey)
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get(middleware.HeaderRateLimitLimit) != "50" {
+			t.Fatalf("expected X-RateLimit-Limit 50, got %q", rec.Header().Get(middleware.HeaderRateLimitLimit))
+		}
+
+		var body struct {
+			User   map[string]string `json:"user"`
+			Orders []map[string]any  `json:"orders"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("invalid dashboard JSON: %v", err)
+		}
+		if body.User["name"] != "Ada" || len(body.Orders) != 1 || body.Orders[0]["id"] != "ord-1" {
+			t.Fatalf("unexpected dashboard payload: %+v", body)
+		}
+	})
+
+	t.Run("cancels sibling in flight on 500 and short-circuits 503 when breaker opens", func(t *testing.T) {
+		usersBlockOnCancel.Store(true)
+		ordersStatus.Store(http.StatusInternalServerError)
+
+		// 1st failure: returns 502 and cancels in-flight users call.
+		req1 := httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/42", nil)
+		req1.Header.Set(middleware.HeaderAPIKey, testProKey)
+		rec1 := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec1, req1)
+
+		if rec1.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 on orders 500, got %d (%s)", rec1.Code, rec1.Body.String())
+		}
+		select {
+		case <-usersCanceled:
+		case <-time.After(time.Second):
+			t.Fatal("expected sibling users request to cancel immediately")
+		}
+
+		// Reset blocking flag and trigger 2nd failure via orders proxy to reach FailureThreshold=2.
+		usersBlockOnCancel.Store(false)
+		req2 := httptest.NewRequest(http.MethodGet, "/api/v1/orders/1", nil)
+		req2.Header.Set(middleware.HeaderAPIKey, testProKey)
+		rec2 := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 on 2nd orders failure, got %d", rec2.Code)
+		}
+
+		// Now orders breaker is Open -> dashboard must short-circuit with 503 without hitting orders.
+		hitsBeforeOpen := ordersHits.Load()
+		req3 := httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/42", nil)
+		req3.Header.Set(middleware.HeaderAPIKey, testProKey)
+		rec3 := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec3, req3)
+
+		if rec3.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 when orders breaker open, got %d (%s)", rec3.Code, rec3.Body.String())
+		}
+		if ordersHits.Load() != hitsBeforeOpen {
+			t.Fatalf("expected 0 hits to open orders upstream (got %d, want %d)", ordersHits.Load(), hitsBeforeOpen)
+		}
+	})
+}
+

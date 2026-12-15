@@ -10,10 +10,13 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"slices"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"lintel/internal/aggregator"
 	"lintel/internal/auth"
+	"lintel/internal/circuitbreaker"
 	"lintel/internal/config"
 	"lintel/internal/middleware"
 	"lintel/internal/observability"
@@ -76,8 +79,12 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 	)
 
 	bufferPool := proxy.NewBufferPool(defaultProxyBufferSize)
-	transports, err := registerUpstreams(proxyGroup, cfg.Upstreams, bufferPool, logger)
+	transports, registered, err := registerUpstreams(proxyGroup, cfg.Upstreams, bufferPool, logger)
 	if err != nil {
+		return nil, err
+	}
+
+	if err := registerDashboard(proxyGroup, registered, cfg.Aggregator.DashboardTimeout, logger); err != nil {
 		return nil, err
 	}
 
@@ -100,12 +107,17 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 	}, nil
 }
 
+type registeredUpstream struct {
+	target    *url.URL
+	transport http.RoundTripper
+}
+
 func registerUpstreams(
 	group *gin.RouterGroup,
 	upstreams map[string]config.UpstreamConfig,
 	bufferPool httputil.BufferPool,
 	logger *slog.Logger,
-) ([]*http.Transport, error) {
+) ([]*http.Transport, map[string]registeredUpstream, error) {
 	names := make([]string, 0, len(upstreams))
 	for name := range upstreams {
 		names = append(names, name)
@@ -113,24 +125,51 @@ func registerUpstreams(
 	slices.Sort(names)
 
 	transports := make([]*http.Transport, 0, len(names))
+	registered := make(map[string]registeredUpstream, len(names))
 	for _, name := range names {
 		u := upstreams[name]
 		targetURL, err := url.Parse(u.Target)
 		if err != nil {
-			return nil, fmt.Errorf("server: parse upstream %q target: %w", name, err)
+			return nil, nil, fmt.Errorf("server: parse upstream %q target: %w", name, err)
 		}
 
 		resolver, err := proxy.NewStaticResolver(targetURL)
 		if err != nil {
-			return nil, fmt.Errorf("server: build resolver for upstream %q: %w", name, err)
+			return nil, nil, fmt.Errorf("server: build resolver for upstream %q: %w", name, err)
+		}
+
+		cb, err := circuitbreaker.New(name, circuitbreaker.Config{
+			FailureThreshold:  u.CircuitBreaker.FailureThreshold,
+			Cooldown:          u.CircuitBreaker.Cooldown,
+			HalfOpenMaxProbes: u.CircuitBreaker.HalfOpenMaxProbes,
+		}, func(upstream string, from, to circuitbreaker.State) {
+			logger.Warn(
+				"circuit breaker state transition",
+				slog.String("upstream", upstream),
+				slog.String("from", from.String()),
+				slog.String("to", to.String()),
+			)
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("server: build circuit breaker for upstream %q: %w", name, err)
 		}
 
 		transport := proxy.NewTransport(u.ResponseHeaderTimeout)
 		transports = append(transports, transport)
 
-		handler, err := proxy.NewHandler(name, u.StripPrefix, resolver, transport, bufferPool, logger)
+		breakerRT, err := proxy.NewBreakerTransport(transport, cb)
 		if err != nil {
-			return nil, fmt.Errorf("server: build handler for upstream %q: %w", name, err)
+			return nil, nil, fmt.Errorf("server: build breaker transport for upstream %q: %w", name, err)
+		}
+
+		handler, err := proxy.NewHandler(name, u.StripPrefix, resolver, breakerRT, bufferPool, logger)
+		if err != nil {
+			return nil, nil, fmt.Errorf("server: build handler for upstream %q: %w", name, err)
+		}
+
+		registered[name] = registeredUpstream{
+			target:    targetURL,
+			transport: breakerRT,
 		}
 
 		if u.Prefix == "/" {
@@ -141,7 +180,46 @@ func registerUpstreams(
 		group.Any(u.Prefix+"/*path", handler)
 	}
 
-	return transports, nil
+	return transports, registered, nil
+}
+
+func registerDashboard(
+	group *gin.RouterGroup,
+	registered map[string]registeredUpstream,
+	timeout time.Duration,
+	logger *slog.Logger,
+) error {
+	users, hasUsers := registered["users"]
+	orders, hasOrders := registered["orders"]
+	if !hasUsers || !hasOrders {
+		return nil
+	}
+
+	usersEP := aggregator.UpstreamEndpoint{
+		Name:    "users",
+		BaseURL: users.target,
+		Client:  &http.Client{Transport: users.transport},
+	}
+	ordersEP := aggregator.UpstreamEndpoint{
+		Name:    "orders",
+		BaseURL: orders.target,
+		Client:  &http.Client{Transport: orders.transport},
+	}
+
+	handler, err := aggregator.NewDashboardHandler(
+		usersEP,
+		ordersEP,
+		timeout,
+		aggregator.DefaultMaxResponseBytes,
+		aggregator.StrictPolicy{},
+		logger,
+	)
+	if err != nil {
+		return fmt.Errorf("server: build dashboard aggregator: %w", err)
+	}
+
+	group.GET("/api/v1/dashboard/:userId", handler)
+	return nil
 }
 
 // Router returns the underlying Gin engine for in-process testing.
