@@ -266,7 +266,7 @@ aggregator:
 ### Core Build Milestones (Zero External Infra)
 - [x] **Milestone 1 — Core Foundation:** `go.mod`, config loader + fail-fast validation, `slog` + `X-Request-Id` + body-limit middleware, `/healthz` & `/readyz`, modern `ReverseProxy` (`Rewrite`) with tuned `http.Transport`, graceful shutdown.
 - [x] **Milestone 2 — Edge Auth & Tiered Rate Limiting:** `auth.Store` (SHA-256 + `crypto/subtle` + `hash-key` helper), `ratelimit.Limiter` interface, per-tenant token bucket + TTL eviction, quota headers, unit + `-race` + benchmark tests.
-- [ ] **Milestone 3 — Resilience & Fan-Out:** `circuitbreaker.Breaker` per upstream (`Closed`/`Open`/`Half-Open` with bounded probes), `errgroup` BFF aggregator (`/api/v1/dashboard/:userId`) sharing breakers & transport, `httptest` E2E integration suite.
+- [x] **Milestone 3 — Resilience & Fan-Out:** `circuitbreaker.Breaker` per upstream (`Closed`/`Open`/`Half-Open` with bounded probes), `errgroup` BFF aggregator (`/api/v1/dashboard/:userId`) sharing breakers & transport, `httptest` E2E integration suite.
 - [ ] **Milestone 4 — Observability, Chaos Proof & Polish:** Zero-dependency Prometheus `/metrics`, `cmd/mock-upstream` + `cmd/simulator` with live `p50`/`p95`/`p99` & fault injection, `Makefile`, and public GitHub `README.md`.
 
 ### Future Extension Backlog (Opt-In, Plugs Into Existing Interfaces)
