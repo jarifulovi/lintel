@@ -651,3 +651,28 @@ func TestValidate_AggregatorErrors(t *testing.T) {
 	}
 }
 
+func TestLoad_MetricsConfig(t *testing.T) {
+	t.Run("defaults include_tenant_label to false when omitted", func(t *testing.T) {
+		path := writeTempConfig(t, validBaseYAML())
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Metrics.IncludeTenantLabel {
+			t.Fatal("expected IncludeTenantLabel false by default")
+		}
+	})
+
+	t.Run("parses include_tenant_label true", func(t *testing.T) {
+		yamlWithMetrics := validBaseYAML() + "\nmetrics:\n  include_tenant_label: true\n"
+		path := writeTempConfig(t, yamlWithMetrics)
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if !cfg.Metrics.IncludeTenantLabel {
+			t.Fatal("expected IncludeTenantLabel true")
+		}
+	})
+}
+

@@ -23,6 +23,12 @@ type Config struct {
 	Tenants     []TenantConfig            `yaml:"tenants"`
 	Upstreams   map[string]UpstreamConfig `yaml:"upstreams"`
 	Aggregator  AggregatorConfig          `yaml:"aggregator"`
+	Metrics     MetricsConfig             `yaml:"metrics"`
+}
+
+// MetricsConfig controls optional Prometheus label cardinality settings.
+type MetricsConfig struct {
+	IncludeTenantLabel bool `yaml:"include_tenant_label"`
 }
 
 // ServerConfig defines HTTP server listener and timeout bounds.
