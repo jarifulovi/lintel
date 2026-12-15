@@ -36,7 +36,7 @@ func (t *breakerTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil {
 		// Client-side body-cap aborts and caller/sibling cancellations are not upstream faults.
-		if isClientAbortError(err) {
+		if isClientAbortError(req.Context(), err) {
 			done(true)
 			return nil, err
 		}
@@ -52,11 +52,17 @@ func (t *breakerTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	return resp, nil
 }
 
-func isClientAbortError(err error) bool {
+func isClientAbortError(ctx context.Context, err error) bool {
 	var maxBytesErr *http.MaxBytesError
 	if errors.As(err, &maxBytesErr) {
 		return true
 	}
-	return errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	return ctx != nil && errors.Is(ctx.Err(), context.Canceled)
 }
 

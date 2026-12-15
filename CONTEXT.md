@@ -4,7 +4,7 @@
 
 In architecture, a **lintel** is the horizontal structural beam spanning an opening—bearing the weight from above so the passage underneath never collapses. **Lintel** serves the same purpose at the edge of a distributed backend: authenticating callers, enforcing per-tenant traffic quotas, isolating degraded upstream services, and aggregating microservice calls under strict latency and memory budgets.
 
-> **Document Role:** Living engineering context & design specification used while building Lintel. A separate user-facing GitHub `README.md` will be authored once core milestones are implemented.
+> **Document Role:** Living engineering context & design specification for Lintel. See [README.md](README.md) for the user-facing quick start, CLI usage, and observed benchmark/chaos verification results.
 
 ---
 
@@ -200,8 +200,6 @@ lintel/
 └── CONTEXT.md             # This living architecture & context document
 ```
 
-> **Incremental Layout Note:** During Milestones 1–3, `main.go` and `config.example.yaml` live at the repository root to avoid premature folder sprawl; `cmd/` and `configs/` are introduced in Milestone 4 alongside `mock-upstream` and `simulator`.
-
 ---
 
 ## 8. Draft Configuration Schema (`configs/config.example.yaml`)
@@ -267,7 +265,7 @@ aggregator:
 - [x] **Milestone 1 — Core Foundation:** `go.mod`, config loader + fail-fast validation, `slog` + `X-Request-Id` + body-limit middleware, `/healthz` & `/readyz`, modern `ReverseProxy` (`Rewrite`) with tuned `http.Transport`, graceful shutdown.
 - [x] **Milestone 2 — Edge Auth & Tiered Rate Limiting:** `auth.Store` (SHA-256 + `crypto/subtle` + `hash-key` helper), `ratelimit.Limiter` interface, per-tenant token bucket + TTL eviction, quota headers, unit + `-race` + benchmark tests.
 - [x] **Milestone 3 — Resilience & Fan-Out:** `circuitbreaker.Breaker` per upstream (`Closed`/`Open`/`Half-Open` with bounded probes), `errgroup` BFF aggregator (`/api/v1/dashboard/:userId`) sharing breakers & transport, `httptest` E2E integration suite.
-- [ ] **Milestone 4 — Observability, Chaos Proof & Polish:** Zero-dependency Prometheus `/metrics`, `cmd/mock-upstream` + `cmd/simulator` with live `p50`/`p95`/`p99` & fault injection, `Makefile`, and public GitHub `README.md`.
+- [x] **Milestone 4 — Observability, Chaos Proof & Polish:** Zero-dependency Prometheus `/metrics`, `cmd/mock-upstream` + `cmd/simulator` with live `p50`/`p95`/`p99` & fault injection, `Makefile`, and public GitHub `README.md`.
 
 ### Future Extension Backlog (Opt-In, Plugs Into Existing Interfaces)
 > **Scope Boundary:** Items in Sections 1–8 and the Core Build Milestones above are adopted for MVP implementation. Everything below is explicitly deferred for future iterations—only built when benchmarks or deployment needs justify it.

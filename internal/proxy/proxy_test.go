@@ -512,6 +512,12 @@ func TestProxy_CircuitBreakerIgnores4xx(t *testing.T) {
 	}
 }
 
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
 func TestProxy_CircuitBreakerIgnoresClientCancelAnd413(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.ReadAll(r.Body)
@@ -547,9 +553,10 @@ func TestProxy_CircuitBreakerIgnoresClientCancelAnd413(t *testing.T) {
 	r.Use(middleware.BodyLimit(8))
 	r.Any("/api/v1/orders", handler)
 
-	// 4 oversized payloads returning 413 must not trip the breaker.
+	// 4 oversized unknown-length payloads returning 413 through ReverseProxy must not trip the breaker.
 	for range 4 {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/orders", strings.NewReader(strings.Repeat("x", 64)))
+		req.ContentLength = -1
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
 		if rec.Code != http.StatusRequestEntityTooLarge {
@@ -570,8 +577,27 @@ func TestProxy_CircuitBreakerIgnoresClientCancelAnd413(t *testing.T) {
 		}
 	}
 
+	// Simulate http.Transport tearing down a connection (returning io.EOF) when req.Context() is canceled mid-flight.
+	siblingRT, err := NewBreakerTransport(roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		return nil, io.EOF
+	}), cb)
+	if err != nil {
+		t.Fatalf("NewBreakerTransport siblingRT: %v", err)
+	}
+	for range 4 {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstream.URL+"/users/42", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext: %v", err)
+		}
+		if _, err := siblingRT.RoundTrip(req); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected io.EOF, got %v", err)
+		}
+	}
+
 	if cb.State() != circuitbreaker.StateClosed {
-		t.Fatalf("expected breaker to remain Closed after 413s and client cancels, got %s", cb.State())
+		t.Fatalf("expected breaker to remain Closed after 413s, client cancels, and sibling aborts, got %s", cb.State())
 	}
 }
 

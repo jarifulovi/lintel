@@ -1,5 +1,7 @@
 # Compiled binaries and test outputs
 /lintel
+/mock-upstream
+/simulator
 *.exe
 *.test
 *.out

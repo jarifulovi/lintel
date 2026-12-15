@@ -135,9 +135,11 @@ func TestRequestID(t *testing.T) {
 }
 
 func TestBodyLimit(t *testing.T) {
+	handlerCalls := 0
 	r := gin.New()
 	r.Use(BodyLimit(8))
 	r.POST("/upload", func(c *gin.Context) {
+		handlerCalls++
 		_, err := io.ReadAll(c.Request.Body)
 		if err != nil {
 			var maxErr *http.MaxBytesError
@@ -152,6 +154,7 @@ func TestBodyLimit(t *testing.T) {
 	})
 
 	t.Run("allows body within limit", func(t *testing.T) {
+		handlerCalls = 0
 		req := httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader("12345678"))
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
@@ -159,15 +162,37 @@ func TestBodyLimit(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200 for exact limit body, got %d", rec.Code)
 		}
+		if handlerCalls != 1 {
+			t.Fatalf("expected handler to be called once, got %d", handlerCalls)
+		}
 	})
 
-	t.Run("rejects body exceeding limit", func(t *testing.T) {
+	t.Run("rejects declared oversized content length before handler", func(t *testing.T) {
+		handlerCalls = 0
 		req := httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader("123456789"))
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusRequestEntityTooLarge {
 			t.Fatalf("expected 413 for oversized body, got %d", rec.Code)
+		}
+		if handlerCalls != 0 {
+			t.Fatalf("expected handler not to run for declared oversized body, got %d calls", handlerCalls)
+		}
+	})
+
+	t.Run("rejects chunked oversized body via MaxBytesReader", func(t *testing.T) {
+		handlerCalls = 0
+		req := httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader("123456789"))
+		req.ContentLength = -1
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("expected 413 for oversized chunked body, got %d", rec.Code)
+		}
+		if handlerCalls != 1 {
+			t.Fatalf("expected handler to read unknown-length body, got %d calls", handlerCalls)
 		}
 	})
 }
